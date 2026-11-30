@@ -126,6 +126,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--log', action='append', required=True, help='relay.log (можно несколько)')
     ap.add_argument('--since', default='2026-07-29T14:36:00+00:00')
+    ap.add_argument('--until', default=None, help='ISO-время: записи позже уже сохраняет сам classify')
     ap.add_argument('--apply', action='store_true', help='сохранить (без флага — только список)')
     args = ap.parse_args()
     since = datetime.datetime.fromisoformat(args.since)
@@ -138,6 +139,10 @@ def main() -> None:
     records.sort(key=lambda r: r['ts'])
     from govori.transcribe import _is_hallucination  # noqa: PLC0415
 
+    if args.until:
+        until = datetime.datetime.fromisoformat(args.until)
+        until = until if until.tzinfo else until.replace(tzinfo=datetime.timezone.utc)
+        records = [r for r in records if datetime.datetime.fromisoformat(r['ts']) < until]
     picked = select(records, since, is_junk=_is_hallucination)
     # Ротированный и текущий лог перекрываются — схлопнуть одинаковые запросы.
     uniq = {(r['ts'], r['size']): r for r in picked}
