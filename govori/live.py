@@ -2,12 +2,19 @@
 
 Правила (docs/design/streaming-operator.html, «Поток», шаг 3):
 - кусок закрывается по паузе ≥ 0,7 с, концу предложения или раз в 15 с;
-- поправка («вернее», «нет, не так», «точнее») помечает предыдущий кусок
-  как заменённый — итог строится по последней версии.
+- поправка («вернее,», «нет, не так,», «точнее,») закрывает кусок перед собой
+  и помечает предыдущий кусок флагом replaced. Флаг — подсказка: текст
+  нарезчик не выбрасывает, поправку снимает модель при сборке итога.
+  Маркер считается поправкой только как вводное слово — с запятой/двоеточием/
+  тире после него («точнее по датам», «вернее всего», «нет не так ли» — нет).
 
 На готовом тексте (офлайн-прогон этапа 0, пауз нет) кусок закрывается
 на конце предложения, когда набрано ≥ min_words слов, и принудительно
-на max_words словах или max_sec секундах оценочного времени.
+на max_words словах или max_sec секундах оценочного времени. min_words (15)
+меньше, чем умещается в 15 с речи (≈ 19 слов при 1,24 слова/с), иначе
+правило конца предложения не срабатывает и куски режутся посреди фразы.
+Хвост короче min_tail слов приклеивается к предыдущему куску в flush() —
+одинаково в офлайн-нарезке и в живом потоке.
 
 Модуль без зависимостей от macOS и сети: его гоняет и relay, и бенч.
 """
@@ -19,14 +26,19 @@ from typing import Iterable, List, Optional
 
 PAUSE_SEC = 0.7
 MAX_SEC = 15.0
-MIN_WORDS = 25
+MIN_WORDS = 15
 MAX_WORDS = 40
+MIN_TAIL = 8
 
-# Маркер поправки — фраза, с которой начинается замена сказанного.
+# Маркер поправки — вводная фраза, с которой начинается замена сказанного.
+# Последнее слово маркера обязано нести знак вводного оборота (, : — –),
+# иначе это обычное слово фразы («сделай точнее», «вернее всего»).
 _CORRECTION_PHRASES = (
     ('вернее',), ('точнее',), ('поправка',), ('нет', 'не', 'так'),
 )
-_CORRECTION_RE = re.compile(r'^(?:вернее|точнее|поправка|нет,?\s+не\s+так)\b', re.IGNORECASE)
+_PAREN_MARK = (',', ':', '—', '–', '-')
+_CORRECTION_RE = re.compile(
+    r'^(?:вернее|точнее|поправка|нет,?\s+не\s+так)\s*[,:—–-]', re.IGNORECASE)
 _SENTENCE_END_RE = re.compile(r'[.!?…]["»)]*$')
 
 
@@ -45,7 +57,8 @@ class Chunk:
     end: Optional[float] = None
     reason: str = ''              # sentence | max_words | max_sec | pause | correction | final
     is_correction: bool = False   # кусок начинается с поправки
-    replaced: bool = False        # следующий кусок — поправка этого
+    replaced: bool = False        # подсказка: следующий кусок — поправка этого
+    extended: bool = False        # кусок дополнен коротким хвостом в flush()
 
     @property
     def words(self) -> int:
@@ -59,6 +72,7 @@ class Chunker:
     max_words: int = MAX_WORDS
     max_sec: float = MAX_SEC
     pause_sec: float = PAUSE_SEC
+    min_tail: int = MIN_TAIL
     chunks: List[Chunk] = field(default_factory=list)
     _buf: List[Word] = field(default_factory=list)
 
@@ -79,7 +93,9 @@ class Chunker:
     def _correction_split(self) -> Optional[Chunk]:
         """Хвост буфера — маркер поправки: сказанное до него закрывается
         отдельным куском, маркер открывает новый кусок."""
-        tail = [w.text.lower().strip('.,!?…:;—-') for w in self._buf]
+        if not self._buf[-1].text.rstrip().endswith(_PAREN_MARK):
+            return None
+        tail = [w.text.lower().strip('.,!?…:;—–-') for w in self._buf]
         for phrase in _CORRECTION_PHRASES:
             k = len(phrase)
             if len(tail) > k and tuple(tail[-k:]) == phrase:
@@ -114,26 +130,28 @@ class Chunker:
         return closed
 
     def flush(self) -> List[Chunk]:
+        """Закрыть хвост. Хвост короче min_tail слов приклеивается к
+        предыдущему куску (запрос из 3 слов в Brain — шум): возвращается
+        этот предыдущий кусок с флагом extended, его ищут заново."""
+        if not self._buf:
+            return []
+        text = ' '.join(w.text for w in self._buf).strip()
+        prev = self.chunks[-1] if self.chunks else None
+        if (prev is not None and len(text.split()) < self.min_tail
+                and not _CORRECTION_RE.match(text) and not prev.replaced):
+            prev.text = f'{prev.text} {text}'
+            if self._buf[-1].end is not None:
+                prev.end = self._buf[-1].end
+            prev.extended = True
+            self._buf = []
+            return [prev]
         c = self._close('final')
         return [c] if c else []
 
 
-def _attach_short_tail(chunks: List[Chunk], min_tail: int) -> List[Chunk]:
-    """Хвост короче min_tail слов приклеивается к предыдущему куску
-    (если тот не заменён поправкой): запрос из 3 слов в Brain — шум."""
-    if len(chunks) < 2:
-        return chunks
-    last, prev = chunks[-1], chunks[-2]
-    if last.words < min_tail and not last.is_correction and not prev.replaced:
-        prev.text = f'{prev.text} {last.text}'
-        prev.end = last.end
-        chunks = chunks[:-1]
-    return chunks
-
-
 def chunk_text(text: str, duration_sec: Optional[float] = None, *,
                min_words: int = MIN_WORDS, max_words: int = MAX_WORDS,
-               max_sec: float = MAX_SEC, min_tail: int = 8) -> List[Chunk]:
+               max_sec: float = MAX_SEC, min_tail: int = MIN_TAIL) -> List[Chunk]:
     """Нарезать готовый текст диктовки на куски.
 
     duration_sec — длина записи; если задана, время слов оценивается
@@ -142,7 +160,8 @@ def chunk_text(text: str, duration_sec: Optional[float] = None, *,
     tokens = (text or '').split()
     if not tokens:
         return []
-    ch = Chunker(min_words=min_words, max_words=max_words, max_sec=max_sec)
+    ch = Chunker(min_words=min_words, max_words=max_words, max_sec=max_sec,
+                 min_tail=min_tail)
     per = (duration_sec / len(tokens)) if duration_sec else None
     for i, tok in enumerate(tokens):
         w = Word(tok,
@@ -150,10 +169,7 @@ def chunk_text(text: str, duration_sec: Optional[float] = None, *,
                  end=((i + 1) * per) if per else None)
         ch.feed(w)
     ch.flush()
-    chunks = _attach_short_tail(ch.chunks, min_tail)
-    for i, c in enumerate(chunks):
-        c.index = i
-    return chunks
+    return ch.chunks
 
 
 def chunk_words(words: Iterable[Word], **kw) -> List[Chunk]:
@@ -166,5 +182,7 @@ def chunk_words(words: Iterable[Word], **kw) -> List[Chunk]:
 
 
 def final_text(chunks: List[Chunk]) -> str:
-    """Итог по последней версии: заменённые поправкой куски выкидываются."""
-    return ' '.join(c.text for c in chunks if not c.replaced)
+    """Полный текст диктовки. Куски с флагом replaced не выкидываются:
+    распознавание поправки по словам ошибается, а потерянная фраза
+    оператора дороже лишней. Поправку снимает модель при сборке итога."""
+    return ' '.join(c.text for c in chunks)
