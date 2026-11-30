@@ -12,3 +12,7 @@
 5. `analyze.py` → `metrics.json` и сводка.
 
 `brain_client.py` — минимальный клиент HTTP MCP Brain (`localhost:8787/mcp`), только чтение.
+
+Прогон 2 (исправленный нарезчик, контроль «вся диктовка», только `until` = день до диктовки):
+`run2.py` → `runs2.jsonl`; `build_judge2.py` → `judge2_in_*.jsonl` по `criterion2.md` (пары «диктовка — узел»);
+метки → `judge2_out_*.json`; `analyze2.py` → `metrics2.json`.
