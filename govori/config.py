@@ -30,6 +30,9 @@ class GovoriConfig(BaseModel):
     base_url: Optional[str] = Field(default=None)
     api_key_env: str = Field(default="GROQ_API_KEY")
     predict_model: str = Field(default="llama-3.3-70b-versatile")
+    # Голосовая заметка → CC-сессия в проекте session-manager (govori/note_routing.py).
+    # Ключи и умолчания — note_routing.DEFAULTS; пусто = выключено.
+    note_routing: dict = Field(default_factory=dict)
 
     @field_validator("base_url")
     @classmethod

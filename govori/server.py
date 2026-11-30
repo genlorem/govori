@@ -1,6 +1,7 @@
 """FastAPI relay server — receives audio from iPhone Shortcuts via Tailscale."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -43,6 +44,12 @@ _INTENT_CACHE_TTL_SEC = 300.0
 _intent_cache: dict[str, dict] = {}
 _last_classification: dict[str, dict] = {}
 _intent_cache_lock = threading.Lock()
+# Шорткат iPhone шлёт одну запись на stage=classify дважды (2–10 с разницы).
+# Повтор с теми же байтами отдаёт прошлую классификацию: без второго Whisper,
+# второго Haiku и второго сохранения заметки.
+_CLASSIFY_REPLAY_TTL_SEC = 600.0
+_classify_replay: dict[str, dict] = {}
+_classify_audio_locks: dict[str, "asyncio.Lock"] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +223,74 @@ def _get_intent_cache(token: str | None) -> dict | None:
         return dict(item)
 
 
+def _get_classify_replay(a_sha: str) -> dict | None:
+    now = time.monotonic()
+    with _intent_cache_lock:
+        for key in [k for k, v in _classify_replay.items() if now - v["timestamp"] > _CLASSIFY_REPLAY_TTL_SEC]:
+            _classify_replay.pop(key, None)
+            _classify_audio_locks.pop(key, None)
+        item = _classify_replay.get(a_sha)
+        return dict(item) if item else None
+
+
+def _store_classify_replay(a_sha: str, text: str, duration: float, meta: dict) -> None:
+    with _intent_cache_lock:
+        _classify_replay[a_sha] = {"timestamp": time.monotonic(), "text": text, "duration": duration, "meta": meta}
+
+
+def _classify_lock(a_sha: str) -> asyncio.Lock:
+    with _intent_cache_lock:
+        lock = _classify_audio_locks.get(a_sha)
+        if lock is None:
+            lock = _classify_audio_locks[a_sha] = asyncio.Lock()
+        return lock
+
+
+def _save_note_on_classify(text: str, duration: float, meta: dict, a_sha: str,
+                           background_tasks: BackgroundTasks) -> None:
+    """Сохранить заметку сразу на classify и отдать маршрутизацию в фон.
+
+    Шорткат iPhone до stage=execute не доходит (42 classify / 0 execute,
+    29.07–30.11.2026), поэтому заметка, ждущая execute, терялась. Пишет в
+    meta: saved_note_id / saved_path / save_error. Дубль по тексту или аудио
+    за окно дедупа не сохраняется повторно.
+    """
+    from govori import note_routing  # noqa: PLC0415
+    from govori.notes import save_or_merge_note  # noqa: PLC0415
+
+    t_sha = note_routing.text_sha(text)
+    dup = note_routing.find_duplicate(t_sha, a_sha)
+    if dup:
+        meta["saved_note_id"] = dup.get("note_id")
+        meta["saved_path"] = dup.get("path")
+        meta["duplicate"] = True
+        note_routing.journal({"event": "duplicate", "note_id": dup.get("note_id"), "text_sha": t_sha, "audio_sha": a_sha})
+        return
+    base = {k: meta[k] for k in ("title", "contexts", "type", "urgency", "tags", "related_stuck", "review") if k in meta}
+    try:
+        result = save_or_merge_note(text, duration, meta=base or None)
+    except Exception as exc:  # save_or_merge_note глотает свои ошибки; это страховка
+        result = None
+        logger.exception("/note classify save_failed: {}", exc)
+    if not result:
+        meta["save_error"] = "save_failed"
+        note_routing.journal({"event": "save_failed", "text_sha": t_sha, "audio_sha": a_sha,
+                              "dur": round(duration, 2), "text": text})
+        return
+    meta["saved_note_id"] = result.get("note_id")
+    meta["saved_path"] = result.get("path")
+    note_routing.journal({
+        "event": "saved", "note_id": result.get("note_id"), "path": result.get("path"),
+        "action": result.get("action"), "text_sha": t_sha, "audio_sha": a_sha,
+        "chars": len(text), "dur": round(duration, 2), "type": meta.get("type"),
+        "intent": meta.get("intent"), "confidence": meta.get("confidence"), "source": "classify",
+    })
+    background_tasks.add_task(
+        note_routing.route_note, text, dict(meta),
+        note_id=result.get("note_id"), note_path=result.get("path"), t_sha=t_sha,
+    )
+
+
 def _store_last_classification(auth_token: str | None, text: str, duration: float, meta: dict) -> None:
     """Remember this device's most recent classify, keyed by its static auth token.
 
@@ -291,7 +366,11 @@ _FAST_PATH_MAX_SEC = 60.0
 async def _transcribe_correct_note_request(request: Request) -> tuple[str, float, int]:
     file_bytes, src = await _extract_audio_bytes(request)
     logger.debug("/note received {} bytes source={}", len(file_bytes), src)
+    text, duration = _transcribe_correct_note_bytes(file_bytes)
+    return text, duration, len(file_bytes)
 
+
+def _transcribe_correct_note_bytes(file_bytes: bytes) -> tuple[str, float]:
     pre_encoded_buf: BytesIO | None = None
     if _is_preencoded(file_bytes):
         duration = _container_duration_sec(file_bytes)
@@ -341,7 +420,7 @@ async def _transcribe_correct_note_request(request: Request) -> tuple[str, float
     from govori.correct import correct_transcript  # noqa: PLC0415
 
     text, _edits = correct_transcript(text, source="note", use_ai=True)
-    return text, duration, len(file_bytes)
+    return text, duration
 
 
 # ---------------------------------------------------------------------------
@@ -704,27 +783,46 @@ async def dict_endpoint(request: Request, background_tasks: BackgroundTasks) -> 
 
 
 @app.post("/note")
-async def note_endpoint(request: Request) -> JSONResponse:
+async def note_endpoint(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
     t0 = time.monotonic()
     stage = request.query_params.get("stage")
     wants_text_stage = bool(request.query_params.get("text"))
 
     if stage == "classify":
-        text, duration, size = await _transcribe_correct_note_request(request)
+        file_bytes, src = await _extract_audio_bytes(request)
+        logger.debug("/note received {} bytes source={}", len(file_bytes), src)
+        size = len(file_bytes)
         from govori import intents  # noqa: PLC0415
+        from govori.note_routing import audio_sha  # noqa: PLC0415
 
-        meta = intents.classify_intent(text)
-        action = None
-        session_message = None
-        session_candidates: list[str] = []
-        if meta.get("intent") == "do":
-            action_info = intents.classify_do_action(text)
-            action = action_info.get("action")
-            session_message = action_info.get("message")
-            session_candidates = action_info.get("candidates") or []
-        meta["action"] = action
-        meta["session_message"] = session_message
-        meta["session_candidates"] = session_candidates
+        a_sha = audio_sha(file_bytes)
+        async with _classify_lock(a_sha):
+            replay = _get_classify_replay(a_sha)
+            if replay is not None:
+                text, duration, meta = replay["text"], replay["duration"], dict(replay["meta"])
+                action = meta.get("action")
+                session_message = meta.get("session_message")
+                session_candidates = meta.get("session_candidates") or []
+                logger.info("/note stage=classify replay audio={} (повтор шортката, без транскрипции)", a_sha)
+            else:
+                text, duration = _transcribe_correct_note_bytes(file_bytes)
+                meta = intents.classify_intent(text)
+                action = None
+                session_message = None
+                session_candidates = []
+                if meta.get("intent") == "do":
+                    action_info = intents.classify_do_action(text)
+                    action = action_info.get("action")
+                    session_message = action_info.get("message")
+                    session_candidates = action_info.get("candidates") or []
+                meta["action"] = action
+                meta["session_message"] = session_message
+                meta["session_candidates"] = session_candidates
+                # note и do-команда (кроме голосового session_ask) сохраняются сразу:
+                # execute от шортката не приходит, иначе запись теряется.
+                if meta.get("intent", "note") == "note" or (meta.get("intent") == "do" and action != "session_ask"):
+                    _save_note_on_classify(text, duration, meta, a_sha, background_tasks)
+                _store_classify_replay(a_sha, text, duration, meta)
         token = _store_intent_cache(text, duration, meta)
         _store_last_classification(
             request.headers.get("x-govori-token") or request.query_params.get("token"),
@@ -749,6 +847,10 @@ async def note_endpoint(request: Request) -> JSONResponse:
             # and doubles as target picker (candidates list) + confirmation.
             confirm = 1
             line = f"Отправить «{session_message}»?" if session_message else "Отправить в сессию?"
+        elif meta.get("saved_note_id"):
+            line = f"✓ сохранено: {summary}" if intent == "note" else f"✓ {_intent_line(intent, summary)}"
+        elif meta.get("save_error"):
+            line = f"✗ не сохранено: {summary}"
         else:
             line = _intent_line(intent, summary)
         if wants_text_stage:
@@ -775,6 +877,8 @@ async def note_endpoint(request: Request) -> JSONResponse:
                 "action": action,
                 "session_message": session_message,
                 "session_candidates": session_candidates,
+                "saved": bool(meta.get("saved_note_id")),
+                "note_id": meta.get("saved_note_id"),
             }
         )
 
@@ -796,6 +900,17 @@ async def note_endpoint(request: Request) -> JSONResponse:
         from govori import intents  # noqa: PLC0415
 
         predicted_intent = cached_meta.get("intent")
+
+        if intent == "note" and cached_meta.get("saved_note_id"):
+            # Уже сохранена на classify — второй раз не пишем.
+            line = f"✓ сохранено: {cached_meta.get('title') or 'note'}"
+            intents.log_intent_decision({
+                "raw_text": text[:300], "predicted_intent": predicted_intent,
+                "predicted_confidence": cached_meta.get("confidence"), "chosen_intent": "note",
+            })
+            if wants_text_stage:
+                return PlainTextResponse(line)
+            return JSONResponse({"ok": True, "stage": "execute", "intent": "note", "line": line})
 
         if intent == "note":
             from govori.notes import save_or_merge_note  # noqa: PLC0415
@@ -853,7 +968,10 @@ async def note_endpoint(request: Request) -> JSONResponse:
                 return PlainTextResponse(answer)
             return JSONResponse({"ok": True, "stage": "execute", "intent": "do", "action": action, "answer": answer})
 
-        answer = intents.dispatch_command(text, cached_meta.get("target"))
+        if cached_meta.get("saved_note_id"):
+            answer = f"Команда сохранена (проект: {cached_meta.get('target') or 'не определён'})."
+        else:
+            answer = intents.dispatch_command(text, cached_meta.get("target"))
         intents.log_intent_decision({
             "raw_text": text[:300], "predicted_intent": "do", "predicted_action": action,
             "predicted_confidence": cached_meta.get("confidence"), "chosen_intent": "do", "chosen_action": action,

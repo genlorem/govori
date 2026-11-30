@@ -56,3 +56,22 @@ def test_api_result_is_trimmed(tr):
     )
     got = tr._call_transcription_api(client, "whisper-large-v3-turbo", io.BytesIO())
     assert got == "Напомни про встречу."
+
+
+@pytest.mark.parametrize("raw", [
+    "Субтитры сделал DimaTorzok",
+    "Субтитры делал DimaTorzok",
+    "Присоединяйтесь к нам на сайте www.cdc.com.ua",
+])
+def test_relay_silence_hallucinations_filtered(tr, raw):
+    """Реальные строки relay.log 13.08–17.11.2026 — запись тишины с iPhone."""
+    assert tr._is_hallucination(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    "Субтитры к ролику SKVO надо переделать до пятницы, сейчас они съезжают на мобильном и закрывают товар",
+    "Присоединиться к созвону в три",
+    "Купи молоко",
+])
+def test_real_speech_not_filtered(tr, raw):
+    assert not tr._is_hallucination(raw)

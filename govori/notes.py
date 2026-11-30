@@ -420,7 +420,7 @@ def _apply_merge_append(candidate, new_text, duration_sec):
         logger.info(f'(merge index write failed: {e})')
     logger.info(f'⇪ merged into: {path.name} (conf n/a)')
 
-def save_or_merge_note(text, duration_sec):
+def save_or_merge_note(text, duration_sec, meta=None):
     """Entry point: classify → merge-check → either merge or save as new.
 
     Returns a result dict for callers that need it (e.g. server.py):
@@ -432,7 +432,8 @@ def save_or_merge_note(text, duration_sec):
         logger.info('notes plugin not configured')
         return None
     try:
-        meta = classify_note(text)
+        # meta — уже готовая классификация (relay classify), без второго вызова Haiku.
+        meta = dict(meta) if meta else classify_note(text)
         if len(meta.get('contexts', [])) > 1:
             text = segment_by_context(text, meta['contexts'])
         candidates = _find_merge_candidates(meta['contexts'])
@@ -449,9 +450,12 @@ def save_or_merge_note(text, duration_sec):
         logger.info(f'save_or_merge_note error: {e}')
         return None
 
-def _save_note_with_meta(text, duration_sec, meta):
-    """Write note using a pre-computed meta dict (avoids re-classifying)."""
-    now = datetime.datetime.now().astimezone()
+def _save_note_with_meta(text, duration_sec, meta, now=None, source='voice'):
+    """Write note using a pre-computed meta dict (avoids re-classifying).
+
+    now — время создания (восстановление старых заметок из лога relay).
+    """
+    now = now or datetime.datetime.now().astimezone()
     date_str = now.strftime('%Y-%m-%d')
     time_str = now.strftime('%H%M')
     slug = _sanitize_slug(meta['title'])
@@ -459,7 +463,7 @@ def _save_note_with_meta(text, duration_sec, meta):
     target_dir = _resolve_path(cfg.NOTES_CFG['output_dir'], now)
     target_dir.mkdir(parents=True, exist_ok=True)
     note_path = target_dir / f'{note_id}.md'
-    fm_lines = ['---', f'id: {note_id}', f"created: {now.isoformat(timespec='seconds')}", 'source: voice', f'duration_sec: {int(round(duration_sec))}', f"contexts: {json.dumps(meta['contexts'], ensure_ascii=False)}", f"type: {meta['type']}", f"urgency: {meta['urgency']}", f"tags: {json.dumps(meta['tags'], ensure_ascii=False)}", f"related_stuck: {json.dumps(meta['related_stuck'], ensure_ascii=False)}"]
+    fm_lines = ['---', f'id: {note_id}', f"created: {now.isoformat(timespec='seconds')}", f'source: {source}', f'duration_sec: {int(round(duration_sec))}', f"contexts: {json.dumps(meta['contexts'], ensure_ascii=False)}", f"type: {meta['type']}", f"urgency: {meta['urgency']}", f"tags: {json.dumps(meta['tags'], ensure_ascii=False)}", f"related_stuck: {json.dumps(meta['related_stuck'], ensure_ascii=False)}"]
     if meta.get('review'):
         fm_lines.append('review: true')
     fm_lines.append('---')

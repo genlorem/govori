@@ -468,9 +468,21 @@ def transcribe_with_fallback(audio, duration_sec, *, on_progress: Optional[Calla
 _FOREIGN_SCRIPT_RE = re.compile('[　-鿿가-힯豈-﫿＀-￯֐-ۿ܀-޿ऀ-෿฀-࿿က-႟Ⴀ-ჿሀ-፿]')
 
 
+# Короткие титры-галлюцинации с вариациями ("Субтитры делал DimaTorzok",
+# "Присоединяйтесь к нам на сайте www.cdc.com.ua") — Whisper на тишине. В relay
+# 13.08–17.11.2026 таких 11 из 15 записей-заметок; точный словарь их не ловил.
+_SHORT_HALLUCINATION_RE = re.compile(
+    r"dimatorzok|^субтитры\b|^редактор субтитров|^присоединяйтесь к нам\b|^подписывайтесь\b",
+    re.IGNORECASE,
+)
+_SHORT_HALLUCINATION_MAX = 70
+
+
 def _is_hallucination(text):
     text_check = text.lower().strip().rstrip(".!?,;:…").strip()
     if text_check in WHISPER_HALLUCINATIONS or text.lower().strip() in WHISPER_HALLUCINATIONS:
+        return True
+    if len(text_check) <= _SHORT_HALLUCINATION_MAX and _SHORT_HALLUCINATION_RE.search(text_check):
         return True
     if _FOREIGN_SCRIPT_RE.search(text):
         return True
