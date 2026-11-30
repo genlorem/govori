@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 from loguru import logger
@@ -46,6 +47,11 @@ DEFAULTS: dict = {
     # Команда уведомления владельцу (stage=auto&async=1): argv + текст последним
     # аргументом, например ~/bin/tg-notify. Пусто — без уведомлений.
     'notify_cmd': '',
+    # Выбор проекта с вероятностями и кнопки в боте Говори (note_confirm.py).
+    # Работает при confirm_enabled и GOVORI_BOT_TOKEN + GOVORI_BOT_CHAT_ID в env.
+    'confirm_enabled': False,
+    'confirm_threshold': 0.7,
+    'jev_model': 'jev-1.13.0',
     'model': 'sonnet',
     'effort': 'medium',
     # Командные репо (Travelmart, Persona) и служебные проекты: туда заметка
@@ -137,7 +143,16 @@ def spawns_last_hour() -> int:
 
 
 def notify(text: str) -> bool:
-    """Уведомление владельцу (итог фоновой обработки). Никогда не бросает."""
+    """Уведомление владельцу (итог фоновой обработки). Никогда не бросает.
+
+    Первым идёт бот Говори; если он не принял сообщение — notify_cmd.
+    """
+    from . import note_confirm  # noqa: PLC0415
+
+    if text and note_confirm.enabled(settings()):
+        if note_confirm.send_message(text.replace('`', '')) is not None:
+            journal({'event': 'notify', 'ok': True, 'len': len(text), 'via': 'bot'})
+            return True
     cmd = str(settings().get('notify_cmd') or '').strip()
     if not cmd or not text:
         return False
@@ -274,6 +289,12 @@ def _session_name(meta: dict) -> str:
     return f'golos-{slug}'
 
 
+def session_url(sid: str) -> str:
+    base = str(settings().get('sm_public_url') or '').rstrip('/')
+    # «_» → %5F: в Telegram Markdown «__» в имени сессии ломает разбор сообщения.
+    return f"{base}/?sid={quote(sid).replace('_', '%5F')}" if base else ''
+
+
 def route_note(text: str, meta: dict, *, note_id: str | None = None, note_path: str | None = None,
                t_sha: str | None = None, created: datetime.datetime | None = None) -> dict:
     """Решить и (если надо) поднять сессию. Никогда не бросает; итог — в журнал."""
@@ -293,7 +314,23 @@ def route_note(text: str, meta: dict, *, note_id: str | None = None, note_path: 
                 rec.update(decision='rate_limited', reason=f'{used}/h')
                 return rec
             projects = list_projects(s['sm_url'])
-            project, source = pick_project(text, meta, projects, s)
+            from . import note_confirm  # noqa: PLC0415
+
+            if note_confirm.enabled(s):
+                ranking = note_confirm.rank_projects(text, meta, projects, s)
+                project, probability = ranking['ranked'][0]
+                source = ranking['source']
+                rec.update(probability=probability, candidates=ranking['ranked'][:3])
+                if not ranking['confident']:
+                    key = note_confirm.ask(text, meta, ranking, note_id=note_id,
+                                           note_path=note_path, created=created)
+                    if key:
+                        rec.update(decision='asked', ask_key=key, project_source=source)
+                        return rec
+                    # Кнопки не ушли — заметка не должна зависнуть: стартуем первый вариант.
+                    rec['ask_failed'] = True
+            else:
+                project, source = pick_project(text, meta, projects, s)
             rec.update(project=project, project_source=source)
             sid, err = spawn_session(s['sm_url'], project, build_prompt(text, meta, note_path, created),
                                      _session_name(meta), s)

@@ -23,6 +23,26 @@
    Сессия поднимается через `POST /api/session/spawn` (gena-vps по tailnet) с промптом «разбери заметку».
    Писать код без «да» владельца промпт запрещает.
 
+## Подтверждение проекта (бот Говори)
+
+Решения владельца 30.11.2026: спрашивать только при низкой уверенности; отдельный бот `@govori_brain_bot` со своим аватаром.
+
+1. Jev (`jev-1.13.0`) возвращает вероятность по каждому разрешённому проекту.
+2. Первый вариант ≥ `confirm_threshold` (0.7) → сессия сразу.
+3. Ниже порога бот присылает три варианта с процентами, «Другой…» (следующие десять) и «Только сохранить».
+   Сессия стартует по нажатию, одна на заметку. Без нажатия заметка остаётся сохранённой.
+4. Jev недоступен или в тексте длинный ряд цифр → первым идёт выбор Haiku, спрашиваем всегда.
+5. Вопрос не отправился → сессия стартует с первым вариантом (`ask_failed` в журнале).
+
+Итоги обработки тоже идут в бот Говори; если он не принял сообщение, уходит `notify_cmd`.
+Relay — единственный поллер `getUpdates` этого бота; второй поллер сломает кнопки.
+
+Включение: `note_routing.confirm_enabled: true` в config.yaml и `GOVORI_BOT_TOKEN`, `GOVORI_BOT_CHAT_ID`,
+`TYPESAFE_API_KEY` в `~/.config/govori/env`. Выключение: `confirm_enabled: false` + рестарт relay.
+Ожидающие заметки лежат в `~/govori-notes/index/note-pending.json`.
+
+Порог 0.7 взят по прогону 21 старой заметки: кнопки получили бы 10. Точность на них не размечена.
+
 ## Шорткат iPhone
 
 Старый шорткат «STT note» (правка 25.09) состоит из шагов: запись → POST classify → условие → POST classify ещё раз → показ.
@@ -59,7 +79,8 @@ note_routing:
 | `saved` | note_id, path, text_sha, audio_sha, chars, dur, type, intent, source (`classify` / `recovered`) |
 | `duplicate` | note_id, text_sha, audio_sha — повтор не сохранён |
 | `save_failed` | text_sha, dur, text — текст для ручного восстановления |
-| `route` | note_id, decision (`spawned` / `save_only` / `rate_limited` / `spawn_failed` / `error`), project, project_source, sid, reason, latency_ms |
+| `route` | note_id, decision (`spawned` / `asked` / `save_only` / `rate_limited` / `spawn_failed` / `error`), project, project_source, probability, candidates, sid, reason, latency_ms |
+| `choice` | note_id, decision (`spawned` / `save_only` / `spawn_failed`), suggested, suggested_p, project, rank (0 — первый вариант), wait_sec, sid |
 
 Гварды: потолок спавнов в час по журналу, дедуп по аудио и тексту, флаг `enabled`, deny-list командных репо.
 
@@ -69,6 +90,8 @@ note_routing:
 - доля `spawned` среди `route`;
 - сколько поднятых сессий владелец открыл и сколько архивировал без ответа (по sid в SM);
 - `spawn_failed` = 0;
+- доля `asked` среди маршрутов и доля `choice` с `rank` = 0 (по ней двигается порог);
+- `asked` без `choice` — заметки, на которые не нажали;
 - `duplicate` > 0 (повтор шортката ловится).
 
 Если владелец не открывает больше половины сессий, поднять `min_chars` или сузить `spawn_types`.

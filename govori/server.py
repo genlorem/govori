@@ -384,19 +384,9 @@ def _auto_error_text(exc: HTTPException) -> str:
     return _AUTO_ERROR_TEXT.get(reason) or f"✗ Ошибка: {detail.get('error') or exc.detail}"
 
 
-def _session_url(sid: str) -> str:
-    from urllib.parse import quote  # noqa: PLC0415
-
-    from govori import note_routing  # noqa: PLC0415
-
-    base = str(note_routing.settings().get("sm_public_url") or "").rstrip("/")
-    # «_» → %5F: в Telegram Markdown «__» в имени сессии ломает разбор сообщения.
-    return f"{base}/?sid={quote(sid).replace('_', '%5F')}" if base else ""
-
-
 def _auto_result_text(text: str, meta: dict, summary: str, *, markdown: bool = False) -> str:
     """Итог stage=auto одной строкой (+ строка о сессии). markdown — для Telegram."""
-    from govori import intents  # noqa: PLC0415
+    from govori import intents, note_routing  # noqa: PLC0415
 
     intent = meta.get("intent", "note")
     if intent == "ask":
@@ -418,9 +408,11 @@ def _auto_result_text(text: str, meta: dict, summary: str, *, markdown: bool = F
         return f"✗ не сохранено: {summary}"
     line = f"✓ сохранено: {summary}"
     route = meta.get("route") if isinstance(meta.get("route"), dict) else {}
-    if route.get("decision") == "spawned" and route.get("sid"):
+    if route.get("decision") == "asked":
+        line += " · проект спрошу в боте Говори"
+    elif route.get("decision") == "spawned" and route.get("sid"):
         sid = route["sid"]
-        url = _session_url(sid)
+        url = note_routing.session_url(sid)
         if markdown:
             line += f"\n→ сессия `{sid}`" + (f"\n{url}" if url else "")
         else:
@@ -462,10 +454,13 @@ def _auto_job(file_bytes: bytes, a_sha: str, owner: bool, received_at: float) ->
     from govori import note_routing  # noqa: PLC0415
 
     msg = ""
+    skip_notify = False
     try:
         text, duration, meta = _classify_fresh(file_bytes, a_sha, owner=owner,
                                                background_tasks=None, route_sync=True)
         summary = _md_safe(meta.get("summary") or meta.get("title") or "note")
+        # Вопрос с кнопками уже ушёл в бот и заменяет итоговое сообщение.
+        skip_notify = (meta.get("route") or {}).get("decision") == "asked" and not meta.get("duplicate")
         result = _auto_result_text(text, meta, summary, markdown=True)
         if meta.get("intent") == "ask":
             result = f"🔍 {_md_safe(result[2:])}"
@@ -480,7 +475,8 @@ def _auto_job(file_bytes: bytes, a_sha: str, owner: bool, received_at: float) ->
             _auto_inflight.discard(a_sha)
         note_routing.journal({"event": "auto_done", "audio_sha": a_sha,
                               "latency_ms": int((time.monotonic() - received_at) * 1000), "msg": msg[:300]})
-        note_routing.notify(msg)
+        if not skip_notify:
+            note_routing.notify(msg)
 
 
 async def _note_auto_async(request: Request, background_tasks: BackgroundTasks) -> str:
@@ -632,7 +628,11 @@ async def lifespan(app: FastAPI):  # noqa: ANN001
         config.base_url,
     )
     _warmup()
+    from govori import note_confirm  # noqa: PLC0415
+
+    note_confirm.start_poller()
     yield
+    note_confirm.stop_poller()
 
 
 def _warmup() -> None:
