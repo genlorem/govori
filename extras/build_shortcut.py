@@ -136,6 +136,14 @@ def build_shortcut(name: str, url: str, mode: str) -> dict:
             },
         },
     ]
+    if mode == "auto":
+        # Явная ссылка на запись в теле запроса. На автосцепке «Govori Заметка»
+        # 30.11.2026 ушла с пустым телом (relay: len-hdr=0 → 400); рабочий
+        # шорткат владельца «STT note» передаёт аудио именно так.
+        actions[1]["WFWorkflowActionParameters"]["WFRequestVariable"] = {
+            "Value": {"OutputUUID": record_uuid, "Type": "ActionOutput", "OutputName": "Recorded Audio"},
+            "WFSerializationType": "WFTextTokenAttachment",
+        }
 
     if mode == "dict":
         # 3. Copy to Clipboard — no WFInput, auto-chains the plain-text response
