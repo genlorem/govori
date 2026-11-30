@@ -29,6 +29,8 @@ JEV_URL = 'https://api.typesafe.ai/v1/systemone'
 TOP_N = 3
 MORE_N = 10
 PENDING_KEEP = 200
+# Как часто обновлять «⏳ Запускаю…», пока session-manager поднимает сессию.
+PROGRESS_SEC = 3.0
 
 # Чтение и запись файла ожидающих заметок; он же не даёт двум нажатиям поднять
 # две сессии.
@@ -249,6 +251,70 @@ def _age_sec(entry: dict) -> int | None:
         return None
 
 
+def _show(where: dict, head: str, line: str, kb: list | None = None) -> bool:
+    """Переписать сообщение с кнопками. Пустой kb убирает кнопки."""
+    return api('editMessageText', {**where, 'text': f'{head}\n\n{line}', 'disable_web_page_preview': True,
+                                   'reply_markup': {'inline_keyboard': kb or []}}) is not None
+
+
+def _show_result(where: dict, head: str, line: str, kb: list | None = None) -> None:
+    """Итог обязан дойти: сообщение не переписалось — приходит новым."""
+    if not _show(where, head, line, kb):
+        send_message(f'{head}\n\n{line}', kb)
+
+
+def _run_bg(fn) -> None:
+    # Запуск сессии идёт вне поллера: следующие нажатия получают ответ сразу.
+    threading.Thread(target=fn, name='govori-spawn', daemon=True).start()
+
+
+def _spawn_with_progress(where: dict, head: str, project: str, spawn) -> tuple[str | None, str | None]:
+    done = threading.Event()
+    step = PROGRESS_SEC
+
+    def tick() -> None:
+        n = 0
+        while not done.wait(step):
+            n += 1
+            _show(where, head, f'⏳ Запускаю сессию в {project}… {round(n * step)} с')
+
+    ticker = threading.Thread(target=tick, daemon=True)
+    ticker.start()
+    try:
+        return spawn()
+    except Exception as exc:
+        logger.exception('govori-bot spawn failed: {}', _mask(exc))
+        return None, _mask(exc)
+    finally:
+        done.set()
+        # Иначе запоздавший «⏳» перетрёт итог.
+        ticker.join()
+
+
+def _start_session(key: str, entry: dict, rank: int, project: str, log: dict, where: dict, head: str) -> None:
+    def spawn() -> tuple[str | None, str | None]:
+        s = nr.settings()
+        try:
+            created = datetime.datetime.fromisoformat(entry['created'])
+        except ValueError:
+            created = None
+        return nr.spawn_session(
+            s['sm_url'], project, nr.build_prompt(entry['text'], entry['meta'], entry.get('note_path'), created),
+            nr._session_name(entry['meta']), s)
+
+    sid, err = _spawn_with_progress(where, head, project, spawn)
+    if not sid:
+        _set_status(key, 'waiting')
+        nr.journal({**log, 'decision': 'spawn_failed', 'project': project, 'rank': rank, 'error': err})
+        _show_result(where, head, f'✗ Сессию в {project} поднять не удалось. Нажми ещё раз позже.',
+                     keyboard(key, entry['ranked']))
+        return
+    _set_status(key, 'done', sid=sid, project=project)
+    nr.journal({**log, 'decision': 'spawned', 'project': project, 'rank': rank, 'sid': sid})
+    url = nr.session_url(sid)
+    _show_result(where, head, f'✓ {project}: сессия {sid}' + (f'\n{url}' if url else ''))
+
+
 def handle_callback(cq: dict) -> None:
     """Нажатие кнопки. Чужие чаты игнорируются."""
     _, chat_id = bot_credentials()
@@ -262,11 +328,7 @@ def handle_callback(cq: dict) -> None:
     def answer(text: str = '') -> None:
         api('answerCallbackQuery', {'callback_query_id': cq.get('id'), 'text': text})
 
-    def rewrite(line: str, kb: list | None = None) -> None:
-        head = str(msg.get('text') or '').split('\n\n')[0]
-        payload = {**where, 'text': f'{head}\n\n{line}', 'disable_web_page_preview': True,
-                   'reply_markup': {'inline_keyboard': kb or []}}
-        api('editMessageText', payload)
+    head = str(msg.get('text') or '').split('\n\n')[0]
 
     if action in ('more', 'back'):
         with _pending_lock:
@@ -287,7 +349,7 @@ def handle_callback(cq: dict) -> None:
         _set_status(key, 'skipped')
         nr.journal({**log, 'decision': 'save_only'})
         answer('Сохранено без сессии')
-        rewrite('Без сессии: заметка сохранена.')
+        _show_result(where, head, '✓ Без сессии: заметка сохранена.')
         return
     try:
         rank = int(parts[3])
@@ -296,29 +358,27 @@ def handle_callback(cq: dict) -> None:
         _set_status(key, 'waiting')
         return answer('Не понял кнопку')
 
-    answer(f'Запускаю в {project}…')
-    s = nr.settings()
-    try:
-        created = datetime.datetime.fromisoformat(entry['created'])
-    except ValueError:
-        created = None
-    sid, err = nr.spawn_session(
-        s['sm_url'], project, nr.build_prompt(entry['text'], entry['meta'], entry.get('note_path'), created),
-        nr._session_name(entry['meta']), s)
-    if not sid:
-        _set_status(key, 'waiting')
-        nr.journal({**log, 'decision': 'spawn_failed', 'project': project, 'rank': rank, 'error': err})
-        rewrite('✗ Сессию поднять не удалось. Нажми ещё раз позже.', keyboard(key, entry['ranked']))
-        return
-    _set_status(key, 'done', sid=sid, project=project)
-    nr.journal({**log, 'decision': 'spawned', 'project': project, 'rank': rank, 'sid': sid})
-    url = nr.session_url(sid)
-    rewrite(f'→ {project}: сессия {sid}' + (f'\n{url}' if url else ''))
+    # Отклик до запуска: всплывашка и сообщение без кнопок с «⏳».
+    answer(f'Принял: {project}')
+    _show(where, head, f'⏳ Запускаю сессию в {project}…')
+    _set_status(key, 'busy', message_id=where['message_id'], head=head)
+    _run_bg(lambda: _start_session(key, entry, rank, project, log, where, head))
 
 
 # ── Поллер ────────────────────────────────────────────────────────────────
 
-def _poll_loop() -> None:
+def _restore_interrupted(stuck: dict) -> None:
+    """Вернуть кнопки сообщениям, застывшим на «⏳» из-за рестарта."""
+    _, chat_id = bot_credentials()
+    for key, e in stuck.items():
+        if e.get('message_id'):
+            _show_result({'chat_id': chat_id, 'message_id': e['message_id']}, e.get('head') or '🎙 Заметка',
+                         '✗ Запуск прервал перезапуск сервера. Проверь session-manager; '
+                         'сессии нет — выбери проект ещё раз.', keyboard(key, e['ranked']))
+
+
+def _poll_loop(stuck: dict | None = None) -> None:
+    _restore_interrupted(stuck or {})
     offset = None
     while not _stop.is_set():
         payload: dict = {'timeout': 50, 'allowed_updates': ['callback_query']}
@@ -344,13 +404,13 @@ def start_poller() -> bool:
     # Заметки, застрявшие в busy после рестарта посреди спавна, снова доступны.
     with _pending_lock:
         data = _load_pending()
-        stuck = [e for e in data.values() if e.get('status') == 'busy']
+        stuck = {k: e for k, e in data.items() if e.get('status') == 'busy'}
         if stuck:
-            for e in stuck:
+            for e in stuck.values():
                 e['status'] = 'waiting'
             _save_pending(data)
     _stop.clear()
-    _poller = threading.Thread(target=_poll_loop, name='govori-bot', daemon=True)
+    _poller = threading.Thread(target=_poll_loop, args=(stuck,), name='govori-bot', daemon=True)
     _poller.start()
     logger.info('govori-bot poller started')
     return True

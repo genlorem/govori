@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +27,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(nr, 'list_projects', lambda url: PROJECTS)
     calls: list[tuple[str, dict]] = []
     monkeypatch.setattr(nc, 'api', lambda method, payload, timeout=0: calls.append((method, payload)) or {})
+    monkeypatch.setattr(nc, '_run_bg', lambda fn: fn())
     return {'s': s, 'calls': calls, 'journal': tmp_path / 'note-routing.jsonl'}
 
 
@@ -140,3 +142,71 @@ def test_flag_off_keeps_old_route(env):
     with patch.object(nr, 'pick_project', return_value=('govori', 'llm')), _spawn():
         rec = nr.route_note(TEXT, META)
     assert rec['decision'] == 'spawned' and env['calls'] == []
+
+
+def _edits(env):
+    return [p for m, p in env['calls'] if m == 'editMessageText']
+
+
+def test_press_shows_progress_without_buttons_before_spawn(env):
+    with _rank(*LOW):
+        key = nr.route_note(TEXT, META)['ask_key']
+    env['calls'].clear()
+    seen = []
+
+    def spawn(*a, **k):
+        seen.extend(env['calls'])
+        return 'govori__x', None
+
+    with patch.object(nr, 'spawn_session', side_effect=spawn):
+        _press(f'gv:{key}:p:0')
+    assert [m for m, _ in seen] == ['answerCallbackQuery', 'editMessageText']
+    assert '⏳' in seen[1][1]['text'] and seen[1][1]['reply_markup'] == {'inline_keyboard': []}
+    assert '✓ govori' in _edits(env)[-1]['text']
+
+
+def test_slow_spawn_keeps_updating_and_result_is_last(env, monkeypatch):
+    monkeypatch.setattr(nc, 'PROGRESS_SEC', 0.02)
+    with _rank(*LOW):
+        key = nr.route_note(TEXT, META)['ask_key']
+
+    def slow(*a, **k):
+        time.sleep(0.15)
+        return 'govori__x', None
+
+    with patch.object(nr, 'spawn_session', side_effect=slow):
+        _press(f'gv:{key}:p:0')
+    texts = [p['text'] for p in _edits(env)]
+    assert sum('⏳' in t for t in texts) >= 3 and '✓' in texts[-1]
+
+
+def test_spawn_exception_returns_buttons(env):
+    with _rank(*LOW):
+        key = nr.route_note(TEXT, META)['ask_key']
+    with patch.object(nr, 'spawn_session', side_effect=RuntimeError('boom')):
+        _press(f'gv:{key}:p:0')
+    last = _edits(env)[-1]
+    assert '✗' in last['text'] and last['reply_markup']['inline_keyboard']
+    assert nc._load_pending()[key]['status'] == 'waiting'
+
+
+def test_result_arrives_as_new_message_when_edit_fails(env, monkeypatch):
+    with _rank(*LOW):
+        key = nr.route_note(TEXT, META)['ask_key']
+    calls = []
+    monkeypatch.setattr(nc, 'api', lambda m, p, timeout=0: calls.append((m, p)) or (
+        None if m == 'editMessageText' else {}))
+    with _spawn():
+        _press(f'gv:{key}:p:0')
+    assert calls[-1][0] == 'sendMessage' and '✓' in calls[-1][1]['text']
+
+
+def test_restart_during_spawn_returns_buttons(env):
+    with _rank(*LOW):
+        key = nr.route_note(TEXT, META)['ask_key']
+    with patch.object(nc, '_run_bg'):
+        _press(f'gv:{key}:p:0')
+    env['calls'].clear()
+    nc._restore_interrupted({key: nc._load_pending()[key]})
+    last = _edits(env)[-1]
+    assert last['message_id'] == 5 and last['reply_markup']['inline_keyboard']
