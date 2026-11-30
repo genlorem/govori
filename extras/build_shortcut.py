@@ -106,6 +106,8 @@ def build_shortcut(name: str, url: str, mode: str) -> dict:
     """
     record_uuid = _uuid()
     download_uuid = _uuid()
+    # auto: запись стартует сразу при запуске (как в шорткате владельца «STT note»).
+    record_start = "Immediately" if mode == "auto" else "On Tap"
 
     actions = [
         # 1. Record Audio (output auto-feeds the next action)
@@ -114,7 +116,7 @@ def build_shortcut(name: str, url: str, mode: str) -> dict:
             "WFWorkflowActionParameters": {
                 "UUID": record_uuid,
                 "CustomOutputName": "Recorded Audio",
-                "WFRecordingStart": "On Tap",
+                "WFRecordingStart": record_start,
                 "WFRecordingEnd": "On Tap",
                 "WFRecordingCompression": "Normal",
                 "WFRecordingQuality": "Normal",
@@ -153,6 +155,17 @@ def build_shortcut(name: str, url: str, mode: str) -> dict:
                         "✓ ", download_uuid, "Transcript"
                     ),
                     "WFNotificationActionSound": False,
+                },
+            }
+        )
+    elif mode == "auto":
+        # 3. Show Result — ответ сервера целиком: «✓ сохранено: …» или ответ
+        #    на вопрос из Brain (уведомление обрезало бы длинный ответ).
+        actions.append(
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.showresult",
+                "WFWorkflowActionParameters": {
+                    "Text": _text_with_attachment("", download_uuid, "Transcript"),
                 },
             }
         )
@@ -251,6 +264,16 @@ def main() -> None:
         help="Where to write the .shortcut files",
     )
     parser.add_argument(
+        "--only",
+        choices=["dict", "note", "dict-test", "note-auto"],
+        help="Собрать один шорткат",
+    )
+    parser.add_argument(
+        "--token-env",
+        default=None,
+        help="Имя переменной окружения с токеном relay: дописывается в URL как &token= (значение не печатается)",
+    )
+    parser.add_argument(
         "--no-sign",
         action="store_true",
         help="Skip Apple signing step (iPhone import will fail; mac-only)",
@@ -261,21 +284,34 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     targets = [
-        ("Govori Dict",      "dict", "/dict?text=1",      "Govori_Dict.shortcut"),
-        ("Govori Note",      "note", "/note?text=1",      "Govori_Note.shortcut"),
-        ("Govori Dict TEST", "dict", "/dict-test?text=1", "Govori_DictTest.shortcut"),
+        ("dict", "Govori Dict",      "dict", "/dict?text=1",      "Govori_Dict.shortcut"),
+        ("note", "Govori Note",      "note", "/note?text=1",      "Govori_Note.shortcut"),
+        ("dict-test", "Govori Dict TEST", "dict", "/dict-test?text=1", "Govori_DictTest.shortcut"),
+        # Один запрос: сервер сам классифицирует, сохраняет заметку / отвечает
+        # на вопрос и поднимает сессию в SM (docs/note-routing.md).
+        ("note-auto", "Govori Заметка", "auto", "/note?stage=auto&text=1", "Govori_Zametka.shortcut"),
     ]
-    for name, mode, path_suffix, filename in targets:
+    import os
+
+    token = os.environ.get(args.token_env, "") if args.token_env else ""
+    if args.token_env and not token:
+        raise SystemExit(f"переменная {args.token_env} пуста")
+    for key, name, mode, path_suffix, filename in targets:
+        if args.only and key != args.only:
+            continue
         url = args.url.rstrip("/") + path_suffix
+        if token:
+            url += f"&token={token}"
+        shown = url.replace(token, "***") if token else url
         sc = build_shortcut(name=name, url=url, mode=mode)
         path = out_dir / filename
         with path.open("wb") as f:
             plistlib.dump(sc, f, fmt=plistlib.FMT_XML)
         if args.no_sign:
-            print(f"✓ {path}  →  POST {url}  (unsigned)")
+            print(f"✓ {path}  →  POST {shown}  (unsigned)")
         else:
             signed = _sign(path)
-            print(f"✓ {signed}  →  POST {url}  (signed, iPhone-ready)")
+            print(f"✓ {signed}  →  POST {shown}  (signed, iPhone-ready)")
 
 
 if __name__ == "__main__":

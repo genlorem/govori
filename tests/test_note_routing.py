@@ -246,3 +246,51 @@ def test_classify_do_command_is_saved_but_session_ask_is_not(client, journal):
         r3, _tr, save3, _route = _classify(client, make_wav_bytes(1.6), text="спроси у сессии статус", meta=meta)
     assert r3.json()["saved"] is False
     save3.assert_not_called()
+
+
+# ── stage=auto: один запрос шортката ──────────────────────────────────────
+
+def _auto(client, body: bytes, meta: dict, text: str = IDEA_TEXT, headers=None):
+    save = MagicMock(return_value=dict(_SAVED))
+    with patch("govori.server._decode_audio", return_value=(FAKE_AUDIO, 12.0)), \
+         patch("govori.server._check_audio_quality", return_value=None), \
+         patch("govori.transcribe.transcribe_with_fallback", return_value=text), \
+         patch("govori.correct.correct_transcript", side_effect=lambda t, **kw: (t, [])), \
+         patch("govori.notes._is_hallucination", return_value=False), \
+         patch("govori.notes.save_or_merge_note", save), \
+         patch("govori.intents.classify_intent", return_value=dict(meta)), \
+         patch("govori.intents.brain_answer", return_value="Relay стоит 0 ₽") as brain, \
+         patch("govori.intents.log_intent_decision"), \
+         patch("govori.note_routing.route_note"):
+        r = client.post("/note?stage=auto&text=1", content=body,
+                        headers={**(headers or AUTH), "Content-Type": "application/octet-stream"})
+    return r, save, brain
+
+
+def test_auto_note_saves_and_returns_plain_line(client, journal):
+    r, save, brain = _auto(client, make_wav_bytes(1.0), _NOTE_META)
+    assert r.status_code == 200 and "text/plain" in r.headers["content-type"]
+    assert r.text.startswith("✓ сохранено")
+    save.assert_called_once()
+    brain.assert_not_called()
+
+
+def test_auto_ask_answers_from_brain_once(client, journal):
+    meta = {**_NOTE_META, "intent": "ask"}
+    body = make_wav_bytes(1.2)
+    r, save, brain = _auto(client, body, meta, text="сколько стоит relay")
+    assert r.text == "🔍 Relay стоит 0 ₽"
+    save.assert_not_called()
+    r2, _save, brain2 = _auto(client, body, meta, text="сколько стоит relay")
+    assert r2.text == "🔍 Relay стоит 0 ₽"
+    brain2.assert_not_called()   # повтор шортката — ответ из кэша
+
+
+def test_customer_token_cannot_ask(client, journal, customer_token):
+    meta = {**_NOTE_META, "intent": "ask"}
+    r, save, brain = _auto(client, make_wav_bytes(0.7), meta,
+                           headers={"X-Govori-Token": customer_token, "X-Device-Id": "dev-1"})
+    assert r.status_code == 200
+    assert r.text.startswith("✓ сохранено")
+    brain.assert_not_called()
+    save.assert_called_once()

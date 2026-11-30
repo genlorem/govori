@@ -323,6 +323,43 @@ def _get_last_classification(auth_token: str | None) -> dict | None:
         return dict(item)
 
 
+def _is_owner(request: Request) -> bool:
+    """Master token, or dev mode (no auth configured) where everyone is the owner."""
+    return getattr(request.state, "is_master", False) or not os.environ.get("GOVORI_TOKEN")
+
+
+def _note_auto_response(text: str, meta: dict, summary: str, wants_text: bool):
+    """stage=auto: classify + исполнение одним запросом (шорткат без меню).
+
+    note/do уже сохранены на classify; ask — ответ из Brain; session_ask без
+    выбора сессии не отправляется (нужно подтверждение — только в двухшаговом
+    потоке).
+    """
+    from govori import intents  # noqa: PLC0415
+
+    intent = meta.get("intent", "note")
+    if intent == "ask":
+        answer = meta.get("auto_answer")
+        if answer is None:
+            answer = intents.brain_answer(text)
+            meta["auto_answer"] = answer  # тот же dict в кэше повтора: второй запрос без Brain
+            intents.log_intent_decision({"raw_text": text[:300], "predicted_intent": "ask",
+                                         "predicted_confidence": meta.get("confidence"),
+                                         "chosen_intent": "ask", "stage": "auto"})
+        body = f"🔍 {answer}"
+    elif meta.get("action") == "session_ask":
+        target = (meta.get("session_candidates") or ["?"])[0]
+        body = f"⚡ Не отправлено в {target}: «{meta.get('session_message') or text[:80]}». Для отправки — двухшаговый шорткат."
+    elif meta.get("saved_note_id"):
+        body = f"✓ сохранено: {summary}"
+    else:
+        body = f"✗ не сохранено: {summary}"
+    if wants_text:
+        return PlainTextResponse(body)
+    return JSONResponse({"ok": True, "stage": "auto", "intent": intent, "line": body,
+                         "saved": bool(meta.get("saved_note_id")), "note_id": meta.get("saved_note_id")})
+
+
 _INTENT_LINE_RU = {
     "note": ("📝", "Заметка"),
     "ask": ("🔍", "Вопрос"),
@@ -788,7 +825,7 @@ async def note_endpoint(request: Request, background_tasks: BackgroundTasks) -> 
     stage = request.query_params.get("stage")
     wants_text_stage = bool(request.query_params.get("text"))
 
-    if stage == "classify":
+    if stage in ("classify", "auto"):
         file_bytes, src = await _extract_audio_bytes(request)
         logger.debug("/note received {} bytes source={}", len(file_bytes), src)
         size = len(file_bytes)
@@ -807,6 +844,10 @@ async def note_endpoint(request: Request, background_tasks: BackgroundTasks) -> 
             else:
                 text, duration = _transcribe_correct_note_bytes(file_bytes)
                 meta = intents.classify_intent(text)
+                # ask читает Brain владельца, do управляет его сессиями — клиентский
+                # токен только делает заметки.
+                if not _is_owner(request):
+                    meta["intent"] = "note"
                 action = None
                 session_message = None
                 session_candidates = []
@@ -840,6 +881,8 @@ async def note_endpoint(request: Request, background_tasks: BackgroundTasks) -> 
             meta.get("target"),
             action,
         )
+        if stage == "auto":
+            return _note_auto_response(text, meta, summary, wants_text_stage)
         confidence = meta.get("confidence", "high")
         confirm = 0 if confidence == "high" else 1
         if action == "session_ask":
