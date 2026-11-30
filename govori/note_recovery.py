@@ -100,6 +100,8 @@ def apply(records: list[dict]) -> list[dict]:
     from govori import config as cfg  # noqa: PLC0415
     from govori import note_routing, notes  # noqa: PLC0415
 
+    if not cfg.NOTES_CFG:  # вне relay конфиг и плагины не загружены
+        cfg.install_runtime_config(cfg.load_config(), cfg.load_plugins())
     if not cfg.NOTES_CFG:
         raise SystemExit('notes plugin not configured (NOTES_CFG пуст)')
     results = []
