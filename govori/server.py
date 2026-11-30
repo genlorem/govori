@@ -390,7 +390,8 @@ def _session_url(sid: str) -> str:
     from govori import note_routing  # noqa: PLC0415
 
     base = str(note_routing.settings().get("sm_public_url") or "").rstrip("/")
-    return f"{base}/?sid={quote(sid)}" if base else ""
+    # «_» → %5F: в Telegram Markdown «__» в имени сессии ломает разбор сообщения.
+    return f"{base}/?sid={quote(sid).replace('_', '%5F')}" if base else ""
 
 
 def _auto_result_text(text: str, meta: dict, summary: str, *, markdown: bool = False) -> str:

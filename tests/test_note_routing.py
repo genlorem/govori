@@ -335,7 +335,7 @@ def test_auto_async_answers_at_once_and_notifies_with_link(client, journal):
     save.assert_called_once()
     msg = notify.call_args.args[0]
     assert "✓ сохранено" in msg and "`govori__golos-x`" in msg
-    assert "https://sm.test/?sid=govori__golos-x" in msg
+    assert "https://sm.test/?sid=govori%5F%5Fgolos-x" in msg
     assert any(x["event"] == "auto_done" for x in _rows(journal))
 
 
