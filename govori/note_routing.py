@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -40,6 +41,11 @@ DEFAULTS: dict = {
     'min_chars': 80,
     'spawn_types': ['idea', 'todo', 'commitment', 'decision', 'question'],
     'fallback_project': 'life',
+    # Ссылка на сессию в уведомлении: <sm_public_url>/?sid=<sid>.
+    'sm_public_url': '',
+    # Команда уведомления владельцу (stage=auto&async=1): argv + текст последним
+    # аргументом, например ~/bin/tg-notify. Пусто — без уведомлений.
+    'notify_cmd': '',
     'model': 'sonnet',
     'effort': 'medium',
     # Командные репо (Travelmart, Persona) и служебные проекты: туда заметка
@@ -128,6 +134,24 @@ def spawns_last_hour() -> int:
     now = datetime.datetime.now(datetime.timezone.utc)
     return sum(1 for r in _journal_tail()
                if r.get('event') == 'route' and r.get('decision') == 'spawned' and _age_sec(r, now) <= 3600)
+
+
+def notify(text: str) -> bool:
+    """Уведомление владельцу (итог фоновой обработки). Никогда не бросает."""
+    cmd = str(settings().get('notify_cmd') or '').strip()
+    if not cmd or not text:
+        return False
+    argv = [os.path.expanduser(x) for x in cmd.split()]
+    try:
+        r = subprocess.run([*argv, text], timeout=20, capture_output=True, text=True)
+        ok = r.returncode == 0
+        if not ok:
+            logger.warning(f'notify rc={r.returncode}: {r.stderr[:200]}')
+    except Exception as exc:
+        logger.warning(f'notify failed: {exc}')
+        ok = False
+    journal({'event': 'notify', 'ok': ok, 'len': len(text)})
+    return ok
 
 
 # ── Решение и маршрут ─────────────────────────────────────────────────────

@@ -294,3 +294,85 @@ def test_customer_token_cannot_ask(client, journal, customer_token):
     assert r.text.startswith("✓ сохранено")
     brain.assert_not_called()
     save.assert_called_once()
+
+
+# ── апгрейд: async, человеческие ошибки, сессия в ответе ──────────────────
+
+_ROUTE_SPAWNED = {"decision": "spawned", "project": "govori", "sid": "govori__golos-x"}
+
+
+def _auto2(client, body: bytes, meta: dict, *, url="/note?stage=auto&text=1", text=IDEA_TEXT,
+           transcribe=None, route=None, quality=None):
+    save = MagicMock(return_value=dict(_SAVED))
+    notify = MagicMock(return_value=True)
+    from govori import note_routing
+    s = {**note_routing.DEFAULTS, "sm_public_url": "https://sm.test"}
+    with patch("govori.server._decode_audio", return_value=(FAKE_AUDIO, 12.0)), \
+         patch("govori.server._check_audio_quality", side_effect=quality), \
+         patch("govori.transcribe.transcribe_with_fallback", transcribe or MagicMock(return_value=text)), \
+         patch("govori.correct.correct_transcript", side_effect=lambda t, **kw: (t, [])), \
+         patch("govori.notes._is_hallucination", side_effect=lambda t: "DimaTorzok" in t), \
+         patch("govori.notes.save_or_merge_note", save), \
+         patch("govori.intents.classify_intent", return_value=dict(meta)), \
+         patch("govori.intents.brain_answer", return_value="ответ"), \
+         patch("govori.intents.log_intent_decision"), \
+         patch("govori.note_routing.route_note", return_value=dict(route or _ROUTE_SPAWNED)), \
+         patch("govori.note_routing.settings", return_value=s), \
+         patch("govori.note_routing.notify", notify):
+        r = client.post(url, content=body, headers={**AUTH, "Content-Type": "application/octet-stream"})
+    return r, save, notify
+
+
+def test_auto_sync_shows_spawned_session(client, journal):
+    r, save, _n = _auto2(client, make_wav_bytes(1.0), _NOTE_META)
+    assert r.text == "✓ сохранено: Стриминговый режим Говори · сессия govori__golos-x"
+
+
+def test_auto_async_answers_at_once_and_notifies_with_link(client, journal):
+    r, save, notify = _auto2(client, make_wav_bytes(1.0), _NOTE_META, url="/note?stage=auto&text=1&async=1")
+    assert r.status_code == 200
+    assert r.text.startswith("⏳ Принято (12 с)")
+    save.assert_called_once()
+    msg = notify.call_args.args[0]
+    assert "✓ сохранено" in msg and "`govori__golos-x`" in msg
+    assert "https://sm.test/?sid=govori__golos-x" in msg
+    assert any(x["event"] == "auto_done" for x in _rows(journal))
+
+
+def test_auto_async_repeat_is_not_processed_twice(client, journal):
+    body = make_wav_bytes(1.1)
+    _auto2(client, body, _NOTE_META, url="/note?stage=auto&text=1&async=1")
+    r2, save2, notify2 = _auto2(client, body, _NOTE_META, url="/note?stage=auto&text=1&async=1")
+    assert "уже принята" in r2.text
+    save2.assert_not_called()
+    notify2.assert_not_called()
+
+
+def test_auto_async_hallucination_reported_in_notification(client, journal):
+    r, save, notify = _auto2(client, make_wav_bytes(0.9), _NOTE_META, url="/note?stage=auto&text=1&async=1",
+                             text="Субтитры создавал DimaTorzok")
+    assert r.text.startswith("⏳ Принято")
+    save.assert_not_called()
+    assert "Не разобрал речь" in notify.call_args.args[0]
+
+
+def test_auto_human_text_for_empty_and_silent(client, journal):
+    r = client.post("/note?stage=auto&text=1", content=b"", headers=AUTH)
+    assert r.status_code == 200 and "пустое" in r.text
+    from fastapi import HTTPException
+    silent = HTTPException(status_code=400, detail={"ok": False, "reason": "too_short"})
+    r2, save, _n = _auto2(client, make_wav_bytes(0.8), _NOTE_META, url="/note?stage=auto&text=1&async=1",
+                          quality=silent)
+    assert r2.status_code == 200 and r2.text.startswith("🤫 Тишина")
+    save.assert_not_called()
+
+
+def test_notify_runs_command_with_text(monkeypatch, journal):
+    from govori import note_routing
+    monkeypatch.setattr(note_routing, "settings", lambda: {**note_routing.DEFAULTS, "notify_cmd": "/bin/true"})
+    with patch("govori.note_routing.subprocess.run") as run:
+        run.return_value.returncode = 0
+        assert note_routing.notify("привет") is True
+    assert run.call_args.args[0] == ["/bin/true", "привет"]
+    monkeypatch.setattr(note_routing, "settings", lambda: dict(note_routing.DEFAULTS))
+    assert note_routing.notify("x") is False

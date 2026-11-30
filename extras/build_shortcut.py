@@ -140,10 +140,23 @@ def build_shortcut(name: str, url: str, mode: str) -> dict:
         # Явная ссылка на запись в теле запроса. На автосцепке «Govori Заметка»
         # 30.11.2026 ушла с пустым телом (relay: len-hdr=0 → 400); рабочий
         # шорткат владельца «STT note» передаёт аудио именно так.
-        actions[1]["WFWorkflowActionParameters"]["WFRequestVariable"] = {
+        audio_ref = {
             "Value": {"OutputUUID": record_uuid, "Type": "ActionOutput", "OutputName": "Recorded Audio"},
             "WFSerializationType": "WFTextTokenAttachment",
         }
+        actions[1]["WFWorkflowActionParameters"]["WFRequestVariable"] = audio_ref
+        # Запись сначала в iCloud Drive (папка «Быстрые команды/Govori»): при сбое
+        # сети аудио остаётся, его можно отправить повторно (docs/note-routing.md).
+        actions.insert(1, {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.documentpicker.save",
+            "WFWorkflowActionParameters": {
+                "UUID": _uuid(),
+                "WFInput": audio_ref,
+                "WFAskWhereToSave": False,
+                "WFFileDestinationPath": "Govori/",
+                "WFSaveFileOverwrite": False,
+            },
+        })
 
     if mode == "dict":
         # 3. Copy to Clipboard — no WFInput, auto-chains the plain-text response
@@ -297,7 +310,7 @@ def main() -> None:
         ("dict-test", "Govori Dict TEST", "dict", "/dict-test?text=1", "Govori_DictTest.shortcut"),
         # Один запрос: сервер сам классифицирует, сохраняет заметку / отвечает
         # на вопрос и поднимает сессию в SM (docs/note-routing.md).
-        ("note-auto", "Govori Заметка", "auto", "/note?stage=auto&text=1", "Govori_Zametka.shortcut"),
+        ("note-auto", "Govori Заметка", "auto", "/note?stage=auto&async=1&text=1", "Govori_Zametka.shortcut"),
     ]
     import os
 
