@@ -23,6 +23,18 @@
    Сессия поднимается через `POST /api/session/spawn` (gena-vps по tailnet) с промптом «разбери заметку».
    Писать код без «да» владельца промпт запрещает.
 
+## Шорткат iPhone
+
+Старый шорткат «STT note» (правка 25.09) состоит из шагов: запись → POST classify → условие → POST classify ещё раз → показ.
+Второй POST — копия первого, хотя должен был быть execute. Условие сравнивает весь JSON с «1», поэтому меню выбора типа не появляется.
+
+Новый шорткат «Govori Заметка» делает один запрос `POST /note?stage=auto&text=1&token=…`.
+Сервер сам классифицирует запись. Заметку или команду он сохраняет, на вопрос отвечает из Brain.
+Шорткат показывает ответ через Show Result. Отправка сообщения в сессию (session_ask) остаётся только в двухшаговом потоке.
+
+Сборка (на Mac, нужен `shortcuts sign`):
+`GOVORI_TOKEN=… python3 extras/build_shortcut.py --only note-auto --url https://govori.io --token-env GOVORI_TOKEN`
+
 ## Флаги (`~/.config/govori/config.yaml` на de-vps)
 
 ```yaml
