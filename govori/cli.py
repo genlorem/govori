@@ -62,7 +62,7 @@ def cli_plugin(args):
             f"name: {name}\n"
             "description: My custom plugin\n"
             "trigger: shift+fn\n"
-            "classifier_model: claude-haiku-4-5-20251001\n"
+            "classifier_model: claude-haiku-5-5\n"
             "\n"
             "output_dir: ~/govori-notes/{year}/{month}\n"
             "index_file: ~/govori-notes/index/recent.jsonl\n"

@@ -270,7 +270,7 @@ def cli_setup(force=False):
                 "name: notes\n"
                 "description: Classify and save voice notes with AI\n"
                 "trigger: shift+fn\n"
-                "classifier_model: claude-haiku-4-5-20251001\n"
+                "classifier_model: claude-haiku-5-5\n"
                 "\n"
                 f"output_dir: ~/govori-notes/{{year}}/{{month}}\n"
                 f"index_file: ~/govori-notes/index/recent.jsonl\n"

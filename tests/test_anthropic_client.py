@@ -41,7 +41,24 @@ def test_api_key_fallback(monkeypatch):
     with mock.patch.object(notes, "Anthropic") as A:
         client = notes._get_anthropic_client()
         A.assert_called_once_with(api_key="key-x")
-        assert client is A.return_value
+        client.messages.create(model="m", max_tokens=1, system="router", messages=[])
+        assert A.return_value.messages.create.call_args.kwargs["system"] == "router"
+
+
+@pytest.mark.parametrize("env_name", ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+def test_haiku_55_drops_temperature_and_disables_thinking(monkeypatch, env_name):
+    monkeypatch.delenv("ANTHROPIC_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv(env_name, "x")
+    with mock.patch.object(notes, "Anthropic") as A:
+        client = notes._get_anthropic_client()
+        create = A.return_value.messages.create
+        client.messages.create(model="claude-haiku-5-5", max_tokens=1, temperature=0, messages=[])
+        assert "temperature" not in create.call_args.kwargs
+        assert create.call_args.kwargs["thinking"] == {"type": "disabled"}
+        client.messages.create(model="claude-haiku-4-5", max_tokens=1, temperature=0, messages=[])
+        assert create.call_args.kwargs["temperature"] == 0
+        assert "thinking" not in create.call_args.kwargs
 
 
 def test_nothing_configured(monkeypatch):

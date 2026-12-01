@@ -502,7 +502,7 @@ def _apply_self_corrections(text):
         return text
     try:
         resp = anthropic_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model="claude-haiku-5-5",
             max_tokens=500,
             temperature=0,
             system=_SELF_CORRECTION_SYSTEM,

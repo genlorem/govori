@@ -235,7 +235,7 @@ def build_notes_config(plugins):
     index_file = notes.get("index_file", "~/govori-notes/index/recent.jsonl")
 
     return {
-        "classifier_model": notes.get("classifier_model", "claude-haiku-4-5-20251001"),
+        "classifier_model": notes.get("classifier_model", "claude-haiku-5-5"),
         "output_dir": output_dir,
         "index_file": index_file,
         "valid_contexts": valid_contexts,

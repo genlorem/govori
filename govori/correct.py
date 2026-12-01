@@ -193,7 +193,7 @@ def correct_transcript(text: str, *, source: str = "dict", use_ai: bool = True) 
     t0 = time.monotonic()
     try:
         resp = client.messages.create(
-            model=cfg.NOTES_CFG["classifier_model"] if cfg.NOTES_CFG else "claude-haiku-4-5-20251001",
+            model=cfg.NOTES_CFG["classifier_model"] if cfg.NOTES_CFG else "claude-haiku-5-5",
             max_tokens=max(800, len(text) * 2),
             temperature=0,
             # System + glossary is identical across calls → cache it. The glossary

@@ -1,7 +1,7 @@
 name: notes
 description: Classify and save voice notes with AI
 trigger: shift+fn
-classifier_model: claude-haiku-4-5-20251001
+classifier_model: claude-haiku-5-5
 
 # Where to save notes. Supports {year} and {month} placeholders.
 output_dir: ~/govori-notes/{year}/{month}

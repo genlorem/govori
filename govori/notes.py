@@ -36,6 +36,24 @@ OAUTH_BETA_HEADER = 'oauth-2025-04-20'
 CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 
 
+def _model_params(kwargs):
+    """Параметры под модель запроса. Claude 5.5 отвечает 400 на temperature;
+    Haiku 5.5 думает по умолчанию и съедает короткий max_tokens целиком
+    (ответ пустой). Модели из конфига старше 5.5 получают запрос как есть."""
+    if str(kwargs.get('model', '')).startswith('claude-haiku-5'):
+        kwargs.pop('temperature', None)
+        kwargs.setdefault('thinking', {'type': 'disabled'})
+    return kwargs
+
+
+class _CompatMessages:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create(self, **kwargs):
+        return self._inner.create(**_model_params(kwargs))
+
+
 class _OAuthMessages:
     """messages.create that prepends the identity block the OAuth path requires."""
 
@@ -50,13 +68,13 @@ class _OAuthMessages:
         elif isinstance(system, list):
             blocks.extend(system)
         kwargs['system'] = blocks
-        return self._inner.create(**kwargs)
+        return self._inner.create(**_model_params(kwargs))
 
 
-class _OAuthClient:
-    def __init__(self, inner):
+class _ClientWrapper:
+    def __init__(self, inner, messages):
         self._inner = inner
-        self.messages = _OAuthMessages(inner.messages)
+        self.messages = messages
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -76,13 +94,14 @@ def _get_anthropic_client():
     if oauth:
         inner = Anthropic(api_key=None, auth_token=oauth,
                           default_headers={'anthropic-beta': OAUTH_BETA_HEADER})
-        _anthropic_client = _OAuthClient(inner)
+        _anthropic_client = _ClientWrapper(inner, _OAuthMessages(inner.messages))
         return _anthropic_client
     key = os.environ.get('ANTHROPIC_API_KEY')
     if not key:
         logger.error('ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY not set - check ~/.config/govori/env')
         return None
-    _anthropic_client = Anthropic(api_key=key)
+    inner = Anthropic(api_key=key)
+    _anthropic_client = _ClientWrapper(inner, _CompatMessages(inner.messages))
     return _anthropic_client
 
 def _save_note_audio_background(audio, duration_sec):
