@@ -22,7 +22,7 @@ for r in s:
             key = c.text
             if key not in cache:
                 res = {}
-                for cfg, kw in (('default', {}), ('rr_off', {'rerank': 'off'}), ('asof', {'until': day_before})):
+                for cfg, kw in (('default', {'rerank': True}), ('rr_off', {'rerank': 'off'}), ('asof', {'until': day_before})):
                     hits, dt = q(c.text, **kw)
                     res[cfg] = {'hits': hits, 'sec': dt}
                 cache[key] = res

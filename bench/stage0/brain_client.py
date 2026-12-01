@@ -19,7 +19,9 @@ class Brain:
                 return json.loads(line[5:]), h
         return json.loads(raw), h
     def search(self, query, **kw):
-        args = {'query': query, 'brief': True, **kw}
+        # реранк платный ($0,001 за поиск в OpenRouter) — по умолчанию выключен, включать явно rerank=True
+        # (решение владельца 01.12.2026: прогон 30.11 дал ~690 платных поисков, ~$1,1)
+        args = {'query': query, 'brief': True, 'rerank': 'off', **kw}
         t = time.perf_counter()
         r, _ = self._post({'jsonrpc':'2.0','id':self._id(),'method':'tools/call','params':{'name':'brain_search','arguments':args}})
         dt = time.perf_counter() - t
