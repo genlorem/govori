@@ -408,7 +408,9 @@ def _auto_result_text(text: str, meta: dict, summary: str, *, markdown: bool = F
         return f"✗ не сохранено: {summary}"
     line = f"✓ сохранено: {summary}"
     route = meta.get("route") if isinstance(meta.get("route"), dict) else {}
-    if route.get("decision") == "asked":
+    if meta.get("classify_failed"):
+        line += " · ⚠ классификатор недоступен, без сессии"
+    elif route.get("decision") == "asked":
         line += " · проект спрошу в боте Говори"
     elif route.get("decision") == "spawned" and route.get("sid"):
         sid = route["sid"]

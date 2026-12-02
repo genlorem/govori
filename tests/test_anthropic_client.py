@@ -14,7 +14,8 @@ _spec.loader.exec_module(notes)
 
 
 @pytest.fixture(autouse=True)
-def _reset():
+def _reset(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_OAUTH_TOKEN_2", raising=False)
     notes._anthropic_client = None
     yield
     notes._anthropic_client = None
@@ -59,6 +60,41 @@ def test_haiku_55_drops_temperature_and_disables_thinking(monkeypatch, env_name)
         client.messages.create(model="claude-haiku-4-5", max_tokens=1, temperature=0, messages=[])
         assert create.call_args.kwargs["temperature"] == 0
         assert "thinking" not in create.call_args.kwargs
+
+
+class _Status(Exception):
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+def _two_tokens(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_OAUTH_TOKEN", "one")
+    monkeypatch.setenv("ANTHROPIC_OAUTH_TOKEN_2", "two")
+    inners = [mock.MagicMock(), mock.MagicMock()]
+    with mock.patch.object(notes, "Anthropic", side_effect=inners):
+        client = notes._get_anthropic_client()
+    return client, inners[0].messages.create, inners[1].messages.create
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_failover_to_second_token_and_stays_there(monkeypatch, status):
+    client, first, second = _two_tokens(monkeypatch)
+    first.side_effect = _Status(status)
+    second.return_value = "ok"
+    for _ in range(2):
+        assert client.messages.create(model="m", system="router", messages=[]) == "ok"
+    assert first.call_count == 1 and second.call_count == 2
+    # блок идентичности добавлен один раз и после переключения
+    assert len(second.call_args_list[0].kwargs["system"]) == 2
+
+
+@pytest.mark.parametrize("status,second_calls", [(400, 0), (429, 1)])
+def test_failover_raises_when_not_retriable_or_all_exhausted(monkeypatch, status, second_calls):
+    client, first, second = _two_tokens(monkeypatch)
+    first.side_effect = second.side_effect = _Status(status)
+    with pytest.raises(_Status):
+        client.messages.create(model="m", messages=[])
+    assert second.call_count == second_calls
 
 
 def test_nothing_configured(monkeypatch):

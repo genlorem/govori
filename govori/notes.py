@@ -34,6 +34,7 @@ VALID_URGENCY = {'low', 'medium', 'high'}
 _anthropic_client = None
 OAUTH_BETA_HEADER = 'oauth-2025-04-20'
 CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+OAUTH_TOKEN_VARS = ('ANTHROPIC_OAUTH_TOKEN', 'ANTHROPIC_OAUTH_TOKEN_2')
 
 
 def _model_params(kwargs):
@@ -71,6 +72,36 @@ class _OAuthMessages:
         return self._inner.create(**_model_params(kwargs))
 
 
+_FAILOVER_STATUSES = {401, 403, 429}
+
+
+class _FailoverMessages:
+    """messages.create по нескольким аккаунтам подписки: исчерпанная квота (429)
+    или отозванный токен (401/403) переводят запрос на следующий. Удачный
+    аккаунт запоминается, следующий запрос начинается с него."""
+
+    def __init__(self, messages):
+        self._messages = messages
+        self._current = 0
+
+    def create(self, **kwargs):
+        start, total = self._current, len(self._messages)
+        for step in range(total):
+            index = (start + step) % total
+            try:
+                response = self._messages[index].create(**dict(kwargs))
+            except Exception as exc:
+                status = getattr(exc, 'status_code', None)
+                if status not in _FAILOVER_STATUSES or step == total - 1:
+                    raise
+                logger.warning(f'anthropic failover: token #{index + 1} -> {status}, trying next')
+                continue
+            if index != start:
+                self._current = index
+                logger.warning(f'anthropic failover: now on token #{index + 1}')
+            return response
+
+
 class _ClientWrapper:
     def __init__(self, inner, messages):
         self._inner = inner
@@ -90,11 +121,14 @@ def _get_anthropic_client():
     if Anthropic is None:
         logger.error('anthropic package not installed - run: pip install anthropic')
         return None
-    oauth = os.environ.get('ANTHROPIC_OAUTH_TOKEN')
-    if oauth:
-        inner = Anthropic(api_key=None, auth_token=oauth,
-                          default_headers={'anthropic-beta': OAUTH_BETA_HEADER})
-        _anthropic_client = _ClientWrapper(inner, _OAuthMessages(inner.messages))
+    tokens = [t for t in (os.environ.get(n) for n in OAUTH_TOKEN_VARS) if t]
+    if tokens:
+        inners = [Anthropic(api_key=None, auth_token=t,
+                            default_headers={'anthropic-beta': OAUTH_BETA_HEADER})
+                  for t in tokens]
+        messages = [_OAuthMessages(i.messages) for i in inners]
+        _anthropic_client = _ClientWrapper(
+            inners[0], _FailoverMessages(messages) if len(messages) > 1 else messages[0])
         return _anthropic_client
     key = os.environ.get('ANTHROPIC_API_KEY')
     if not key:
@@ -302,7 +336,7 @@ def classify_note(text):
         return _validate_meta(data)
     except Exception as e:
         logger.info(f'Classify error: {e}')
-        return {'title': 'note', 'contexts': ['default'], 'type': 'other', 'urgency': 'low', 'tags': [], 'related_stuck': [], 'review': True}
+        return {'title': 'note', 'contexts': ['default'], 'type': 'other', 'urgency': 'low', 'tags': [], 'related_stuck': [], 'review': True, 'classify_failed': True}
 
 def _resolve_path(template, now):
     """Resolve path template with {year}, {month}, ~ expansion."""
