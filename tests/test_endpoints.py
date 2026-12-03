@@ -189,7 +189,7 @@ def _classify_do(client, action_info):
          patch("govori.intents.classify_intent", return_value=dict(_DO_META)), \
          patch("govori.intents.classify_do_action", return_value=dict(action_info)):
         r = client.post(
-            "/note?stage=classify",
+            "/note?stage=classify&format=json",
             content=wav,
             headers={**AUTH, "Content-Type": "application/octet-stream"},
         )

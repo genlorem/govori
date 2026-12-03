@@ -57,8 +57,8 @@ def _classify(client, body: bytes, text: str = IDEA_TEXT, meta: dict | None = No
          patch("govori.notes._is_hallucination", return_value=False), \
          patch("govori.notes.save_or_merge_note", save), \
          patch("govori.intents.classify_intent", return_value=dict(meta or _NOTE_META)), \
-         patch("govori.note_routing.route_note") as route:
-        r = client.post("/note?stage=classify", content=body,
+         patch("govori.note_routing.route_note", side_effect=lambda *a, **kw: kw["on_plan"]({"decision": "save_only"})) as route:
+        r = client.post("/note?stage=classify&format=json", content=body,
                         headers={**AUTH, "Content-Type": "application/octet-stream"})
     return r, transcribe, save, route
 
@@ -126,8 +126,8 @@ def test_classify_save_failure_is_reported_and_journaled(client, journal):
          patch("govori.notes._is_hallucination", return_value=False), \
          patch("govori.notes.save_or_merge_note", return_value=None), \
          patch("govori.intents.classify_intent", return_value=dict(_NOTE_META)), \
-         patch("govori.note_routing.route_note") as route:
-        r = client.post("/note?stage=classify", content=make_wav_bytes(0.8),
+         patch("govori.note_routing.route_note", side_effect=lambda *a, **kw: kw["on_plan"]({"decision": "save_only"})) as route:
+        r = client.post("/note?stage=classify&format=json", content=make_wav_bytes(0.8),
                         headers={**AUTH, "Content-Type": "application/octet-stream"})
     assert r.json()["line"].startswith("✗ не сохранено")
     route.assert_not_called()
@@ -376,3 +376,107 @@ def test_notify_runs_command_with_text(monkeypatch, journal):
     assert run.call_args.args[0] == ["/bin/true", "привет"]
     monkeypatch.setattr(note_routing, "settings", lambda: dict(note_routing.DEFAULTS))
     assert note_routing.notify("x") is False
+
+
+@pytest.mark.parametrize(('route', 'expected'), [
+    ({'decision': 'asked', 'project': 'govori', 'probability': .59}, '📁 govori 59 % — подтверди в боте Говори'),
+    ({'decision': 'spawning', 'project': 'govori'}, '📁 govori → поднимаю сессию'),
+    ({'decision': 'spawned', 'project': 'govori'}, '📁 govori → сессия поднята'),
+    ({'decision': 'save_only'}, '📁 только сохранено, без сессии'),
+    ({'decision': 'rate_limited'}, '📁 без сессии: лимит в час'),
+    ({'decision': 'spawn_failed'}, '📁 сессию поднять не удалось'),
+    ({'decision': 'error'}, '📁 сессию поднять не удалось'),
+    ({}, '📁 проект определяется'),
+])
+def test_card_route_variants(route, expected):
+    from govori.note_card import note_card
+    card = note_card(IDEA_TEXT, {**_NOTE_META, 'saved_note_id': 'n', 'route': route})
+    assert card.startswith('💡 Идея · 🟡 средняя\nСтриминговый режим Говори\n')
+    assert expected in card
+    assert '✅ Сохранено · 🏷 indie_fabric' in card
+
+
+def test_card_special_variants():
+    from govori.note_card import note_card
+    meta = {**_NOTE_META, 'saved_note_id': 'n'}
+    assert note_card(IDEA_TEXT, {**meta, 'duplicate': True}).startswith('🔁 Уже сохранено')
+    assert note_card(IDEA_TEXT, {**meta, 'saved_note_id': None}).startswith('✗ Не сохранено')
+    assert note_card(IDEA_TEXT, {**meta, 'intent': 'ask'}).startswith('🔍 Вопрос — не сохранён')
+    assert note_card(IDEA_TEXT, {**meta, 'action': 'session_ask', 'session_message': 'статус'}).endswith('«статус»')
+    failed = note_card(IDEA_TEXT, {**meta, 'classify_failed': True})
+    assert '⚠ Классификатор недоступен' in failed and '💡' not in failed
+    excerpt = note_card('слово ' * 50, meta).splitlines()[-1]
+    assert excerpt.endswith('…»') and '\n' not in excerpt
+
+
+def test_route_plan_callback_before_spawn_and_callback_failure(journal):
+    from govori import note_routing as nr
+    plans = []
+    with patch.object(nr, 'settings', return_value=_settings()), \
+         patch.object(nr, 'list_projects', return_value=PROJECTS), \
+         patch.object(nr, 'pick_project', return_value=('govori', 'test')), \
+         patch.object(nr, 'spawn_session', side_effect=lambda *a: (plans[0]['project'], None)):
+        result = nr.route_note(IDEA_TEXT, _NOTE_META, on_plan=lambda plan: plans.append(plan))
+    assert result['decision'] == 'spawned'
+    assert len(plans) == 1 and plans[0]['decision'] == 'spawning'
+    with patch.object(nr, 'settings', return_value=_settings(enabled=False)):
+        result = nr.route_note(IDEA_TEXT, _NOTE_META, on_plan=lambda plan: 1 / 0)
+    assert result['decision'] == 'save_only'
+
+
+def test_plain_card_replay_and_json(client, journal):
+    body = make_wav_bytes(2.2)
+    r, *_ = _classify(client, body)
+    expected = r.json()['card']
+    first = client.post('/note?stage=classify', content=body, headers=AUTH)
+    second = client.post('/note?stage=classify', content=body, headers=AUTH)
+    assert first.text == second.text == expected
+    assert first.headers['content-type'].startswith('text/plain')
+    events = [row for row in _rows(journal) if row['event'] == 'card']
+    assert len(events) == 2 and all(row['replay'] for row in events)
+
+
+def test_slow_plan_and_spawn_notification(client, journal, monkeypatch):
+    import threading
+    from govori import server
+    release = threading.Event()
+    finished = threading.Event()
+    monkeypatch.setattr(server, '_CLASSIFY_PLAN_WAIT_SEC', .01)
+    def route(text, meta, *, on_plan, **kw):
+        release.wait(2)
+        on_plan({'decision': 'spawning', 'project': 'govori'})
+        return {'decision': 'spawned', 'project': 'govori', 'sid': 'govori__test'}
+    def notify(message, *, fallback_text):
+        messages.append(message)
+        fallbacks.append(fallback_text)
+        finished.set()
+    messages, fallbacks = [], []
+    body = make_wav_bytes(2.3)
+    with patch('govori.server._decode_audio', return_value=(FAKE_AUDIO, 12.0)), \
+         patch('govori.server._check_audio_quality'), \
+         patch('govori.transcribe.transcribe_with_fallback', return_value=IDEA_TEXT), \
+         patch('govori.correct.correct_transcript', side_effect=lambda t, **kw: (t, [])), \
+         patch('govori.notes._is_hallucination', return_value=False), \
+         patch('govori.notes.save_or_merge_note', return_value=dict(_SAVED)), \
+         patch('govori.intents.classify_intent', return_value=dict(_NOTE_META)), \
+         patch('govori.note_routing.route_note', side_effect=route), \
+         patch('govori.note_routing.session_url', return_value='https://sm.test/?sid=govori%5F%5Ftest'), \
+         patch('govori.note_routing.notify', side_effect=notify):
+        response = client.post('/note?stage=classify', content=body, headers=AUTH)
+        assert 'проект определяется' in response.text
+        release.set()
+        assert finished.wait(1)
+        replay = client.post('/note?stage=classify', content=body, headers=AUTH)
+    assert 'govori → поднимаю сессию' in replay.text
+    assert 'сессия поднята' in messages[0] and '%5F%5F' in messages[0]
+    assert 'indie_fabric' in messages[0]  # бот Говори — plain text
+    assert 'indie-fabric' in fallbacks[0] and '%5F%5F' in fallbacks[0]  # Markdown-safe для notify_cmd
+    rows = [row for row in _rows(journal) if row['event'] == 'card']
+    assert [row['replay'] for row in rows] == [False, True]
+
+
+def test_classify_plain_error(client):
+    response = client.post('/note?stage=classify', content=b'', headers=AUTH)
+    assert response.status_code == 200 and 'пустое' in response.text
+    response = client.post('/note?stage=classify&format=json', content=b'', headers=AUTH)
+    assert response.status_code == 400

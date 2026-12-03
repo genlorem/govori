@@ -142,10 +142,11 @@ def spawns_last_hour() -> int:
                if r.get('event') == 'route' and r.get('decision') == 'spawned' and _age_sec(r, now) <= 3600)
 
 
-def notify(text: str) -> bool:
+def notify(text: str, *, fallback_text: str | None = None) -> bool:
     """Уведомление владельцу (итог фоновой обработки). Никогда не бросает.
 
-    Первым идёт бот Говори; если он не принял сообщение — notify_cmd.
+    Первым идёт бот Говори; если он не принял сообщение — notify_cmd
+    (с fallback_text, когда ему нужен текст без Markdown-символов).
     """
     from . import note_confirm  # noqa: PLC0415
 
@@ -156,6 +157,7 @@ def notify(text: str) -> bool:
     cmd = str(settings().get('notify_cmd') or '').strip()
     if not cmd or not text:
         return False
+    text = fallback_text or text
     argv = [os.path.expanduser(x) for x in cmd.split()]
     try:
         r = subprocess.run([*argv, text], timeout=20, capture_output=True, text=True)
@@ -296,13 +298,25 @@ def session_url(sid: str) -> str:
 
 
 def route_note(text: str, meta: dict, *, note_id: str | None = None, note_path: str | None = None,
-               t_sha: str | None = None, created: datetime.datetime | None = None) -> dict:
+               t_sha: str | None = None, created: datetime.datetime | None = None, on_plan=None) -> dict:
     """Решить и (если надо) поднять сессию. Никогда не бросает; итог — в журнал."""
     t0 = time.monotonic()
     s = settings()
     rec: dict = {'event': 'route', 'note_id': note_id, 'text_sha': t_sha or text_sha(text),
                  'chars': len(text or ''), 'type': meta.get('type'), 'intent': meta.get('intent'),
                  'target': meta.get('target'), 'contexts': meta.get('contexts')}
+    planned = False
+
+    def publish(plan):
+        nonlocal planned
+        if planned:
+            return
+        planned = True
+        if on_plan:
+            try:
+                on_plan(dict(plan))
+            except Exception as exc:
+                logger.warning('note-routing plan callback failed: {}', exc)
     try:
         ok, reason = should_spawn(text, meta, s)
         if not ok:
@@ -325,13 +339,14 @@ def route_note(text: str, meta: dict, *, note_id: str | None = None, note_path: 
                     key = note_confirm.ask(text, meta, ranking, note_id=note_id,
                                            note_path=note_path, created=created)
                     if key:
-                        rec.update(decision='asked', ask_key=key, project_source=source)
+                        rec.update(decision='asked', ask_key=key, project_source=source, project=project)
                         return rec
                     # Кнопки не ушли — заметка не должна зависнуть: стартуем первый вариант.
                     rec['ask_failed'] = True
             else:
                 project, source = pick_project(text, meta, projects, s)
             rec.update(project=project, project_source=source)
+            publish({**rec, 'decision': 'spawning'})
             sid, err = spawn_session(s['sm_url'], project, build_prompt(text, meta, note_path, created),
                                      _session_name(meta), s)
             if sid:
@@ -347,6 +362,7 @@ def route_note(text: str, meta: dict, *, note_id: str | None = None, note_path: 
         rec.update(decision='error', error=str(exc)[:200])
         return rec
     finally:
+        publish(rec)
         if not rec.pop('_journaled', False):
             rec['latency_ms'] = int((time.monotonic() - t0) * 1000)
             journal(rec)

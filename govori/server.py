@@ -48,6 +48,7 @@ _intent_cache_lock = threading.Lock()
 # Повтор с теми же байтами отдаёт прошлую классификацию: без второго Whisper,
 # второго Haiku и второго сохранения заметки.
 _CLASSIFY_REPLAY_TTL_SEC = 600.0
+_CLASSIFY_PLAN_WAIT_SEC = 3.0
 _classify_replay: dict[str, dict] = {}
 _classify_audio_locks: dict[str, "asyncio.Lock"] = {}
 
@@ -230,7 +231,7 @@ def _get_classify_replay(a_sha: str) -> dict | None:
             _classify_replay.pop(key, None)
             _classify_audio_locks.pop(key, None)
         item = _classify_replay.get(a_sha)
-        return dict(item) if item else None
+        return {**item, "meta": dict(item["meta"])} if item else None
 
 
 def _store_classify_replay(a_sha: str, text: str, duration: float, meta: dict) -> None:
@@ -290,10 +291,30 @@ def _save_note_on_classify(text: str, duration: float, meta: dict, a_sha: str,
         meta["route"] = note_routing.route_note(
             text, dict(meta), note_id=result.get("note_id"), note_path=result.get("path"), t_sha=t_sha)
     else:
-        background_tasks.add_task(
-            note_routing.route_note, text, dict(meta),
-            note_id=result.get("note_id"), note_path=result.get("path"), t_sha=t_sha,
-        )
+        from govori.note_card import note_card
+
+        ready = threading.Event()
+        def on_plan(plan):
+            with _intent_cache_lock:
+                meta["route"] = plan
+            ready.set()
+
+        def route_job():
+            route = note_routing.route_note(
+                text, dict(meta), note_id=result.get("note_id"), note_path=result.get("path"),
+                t_sha=t_sha, on_plan=on_plan)
+            if isinstance(route, dict) and route.get("decision") in ("spawned", "spawn_failed"):
+                card_meta = {**meta, "route": route}
+                url = note_routing.session_url(route["sid"]) if route.get("sid") else ""
+                # Бот Говори шлёт plain text; notify_cmd разбирает Markdown.
+                card = note_card(text, card_meta)
+                tail = "\n" + url if url else ""
+                note_routing.notify(card + tail, fallback_text=_md_safe(card.replace("_", "-")) + tail)
+
+        threading.Thread(target=route_job, daemon=True).start()
+        started = time.monotonic()
+        ready.wait(_CLASSIFY_PLAN_WAIT_SEC)
+        meta["_route_wait_ms"] = round((time.monotonic() - started) * 1000)
 
 
 def _classify_fresh(file_bytes: bytes, a_sha: str, *, owner: bool,
@@ -988,7 +1009,12 @@ async def note_endpoint(request: Request, background_tasks: BackgroundTasks) -> 
             return PlainTextResponse(_auto_error_text(exc))
 
     if stage == "classify":
-        return await _note_classify_or_auto(request, background_tasks, stage, t0, wants_text_stage)
+        try:
+            return await _note_classify_or_auto(request, background_tasks, stage, t0, wants_text_stage)
+        except HTTPException as exc:
+            if wants_text_stage or request.query_params.get("format") == "json":
+                raise
+            return PlainTextResponse(_auto_error_text(exc))
 
     return await _note_execute_or_legacy(request, stage, t0, wants_text_stage)
 
@@ -1056,6 +1082,15 @@ async def _note_classify_or_auto(request: Request, background_tasks: BackgroundT
         if request.query_params.get("field") == "confirm":
             return PlainTextResponse(str(confirm))
         return PlainTextResponse(line)
+    from govori.note_card import note_card
+    card = note_card(text, meta)
+    if request.query_params.get("format") != "json":
+        from govori import note_routing
+        note_routing.journal({"event": "card", "audio_sha": a_sha,
+                              "note_id": meta.get("saved_note_id"), "replay": replay is not None,
+                              "decision": (meta.get("route") or {}).get("decision"),
+                              "wait_ms": 0 if replay is not None else meta.get("_route_wait_ms", 0)})
+        return PlainTextResponse(card)
     return JSONResponse(
         {
             "ok": True,
@@ -1071,6 +1106,7 @@ async def _note_classify_or_auto(request: Request, background_tasks: BackgroundT
             "confidence": confidence,
             "confirm": confirm,
             "line": line,
+            "card": card,
             "action": action,
             "session_message": session_message,
             "session_candidates": session_candidates,
