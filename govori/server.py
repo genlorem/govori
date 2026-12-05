@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +38,46 @@ logger.add(sys.stdout, level="INFO")
 _log_file = Path(os.environ.get("GOVORI_RELAY_LOG") or Path.home() / ".config" / "govori" / "relay.log")
 _log_file.parent.mkdir(parents=True, exist_ok=True)
 logger.add(str(_log_file), rotation="10 MB", retention=5, level="DEBUG")
+
+# Access-лог uvicorn пишет полный путь запроса в relay.log (stdout юнита). Шорткат передаёт
+# токен в query (`/note?...&token=…`), до 05.12.2026 он лежал в журнале открытым текстом.
+_TOKEN_QS_RE = re.compile(r"((?:^|[?&])token=)[^&#\s\"]+")
+
+
+def mask_token(text: str) -> str:
+    return _TOKEN_QS_RE.sub(r"\1***", text)
+
+
+class MaskTokenFilter(logging.Filter):
+    """Маскирует ?token= в записях логгера (uvicorn.access: args = client, method, path, ver, status)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = mask_token(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(mask_token(a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+def install_access_log_mask() -> None:
+    """Фильтр на логгер uvicorn.access и его обработчики; повторный вызов не дублирует."""
+    lg = logging.getLogger("uvicorn.access")
+    for target in [lg, *lg.handlers]:
+        if not any(isinstance(f, MaskTokenFilter) for f in target.filters):
+            target.addFilter(MaskTokenFilter())
+
+
+def uvicorn_log_config() -> dict:
+    """LOGGING_CONFIG uvicorn с маской токена на обработчике access."""
+    import copy  # noqa: PLC0415
+
+    from uvicorn.config import LOGGING_CONFIG  # noqa: PLC0415
+
+    conf = copy.deepcopy(LOGGING_CONFIG)
+    conf.setdefault("filters", {})["mask_token"] = {"()": "govori.server.MaskTokenFilter"}
+    conf["handlers"]["access"].setdefault("filters", []).append("mask_token")
+    return conf
+
 
 # ---------------------------------------------------------------------------
 # State
@@ -636,6 +678,7 @@ def _transcribe_correct_note_bytes(file_bytes: bytes) -> tuple[str, float]:
 async def lifespan(app: FastAPI):  # noqa: ANN001
     global _uptime_start, _bound_host
     _uptime_start = time.monotonic()
+    install_access_log_mask()
     config = load_config()
     try:
         from govori.config import load_plugins  # noqa: PLC0415
@@ -1337,7 +1380,7 @@ def main() -> None:
 
     host = _resolve_bind_host()
     port = int(os.environ.get("GOVORI_RELAY_PORT", "8765"))
-    uvicorn.run("govori.server:app", host=host, port=port, log_level="info")
+    uvicorn.run("govori.server:app", host=host, port=port, log_level="info", log_config=uvicorn_log_config())
 
 
 if __name__ == "__main__":
