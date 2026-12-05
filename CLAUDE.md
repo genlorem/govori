@@ -197,3 +197,7 @@ Voice dictation tool for macOS. Hold fn to record, release to transcribe and pas
 | Skill | Description | Path |
 |-------|-------------|------|
 | debug-prod |  | `.claude/skills/debug-prod/SKILL.md` |
+
+## Project Agents
+
+- Голосовые заметки (relay, классификатор, маршрут в SM, бот подтверждения, `~/life/notes`) ведёт агент `govori-notes` (`.claude/agents/govori-notes.md`): сторож без LLM `scripts/notes-guard.py` по крону SM будит его при потере заметки; дизайн и ревизия — `docs/design/notes-agent.md`. Тесты на de-vps не пишут в боевой `relay.log` (`GOVORI_RELAY_LOG` в `tests/conftest.py`).
