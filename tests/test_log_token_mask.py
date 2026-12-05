@@ -19,6 +19,7 @@ def test_mask_token_in_query_keeps_other_params():
     assert server.mask_token(f"/note?stage=classify&token={TOKEN}") == "/note?stage=classify&token=***"
     assert server.mask_token(f"/note?token={TOKEN}&text=1") == "/note?token=***&text=1"
     assert server.mask_token("/note?stage=auto") == "/note?stage=auto"
+    assert server.mask_token("/v1/onboarding/config?token= HTTP") == "/v1/onboarding/config?token=*** HTTP"
 
 
 def test_filter_masks_access_record_args():

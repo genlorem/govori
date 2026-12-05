@@ -41,7 +41,7 @@ logger.add(str(_log_file), rotation="10 MB", retention=5, level="DEBUG")
 
 # Access-лог uvicorn пишет полный путь запроса в relay.log (stdout юнита). Шорткат передаёт
 # токен в query (`/note?...&token=…`), до 05.12.2026 он лежал в журнале открытым текстом.
-_TOKEN_QS_RE = re.compile(r"((?:^|[?&])token=)[^&#\s\"]+")
+_TOKEN_QS_RE = re.compile(r"((?:^|[?&])token=)[^&#\s\"]*")  # пустое значение — тоже ***, сверка grep 'token=[^*]' = 0
 
 
 def mask_token(text: str) -> str:
