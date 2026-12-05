@@ -175,6 +175,20 @@ def test_route_fact_and_short_note_only_save(journal):
     sp.assert_not_called()
 
 
+def test_route_explicit_command_spawns_despite_short_text(journal):
+    """Замер 05.12.2026: «Запусти сессию, чтобы скачать все части Гарри Поттера…» —
+    76 символов, intent=do, confidence=high — ушла в save_only/short. Явная команда
+    длиной не отсекается; заметка (intent=note) той же длины — по-прежнему short."""
+    cmd = "Запусти сессию, чтобы скачать все части Гарри Поттера на русском на GenFlix."
+    rec, sp = _route(_settings(), text=cmd, meta={**_NOTE_META, "type": "todo", "intent": "do", "confidence": "high"})
+    assert rec["decision"] == "spawned"
+    sp.assert_called_once()
+    rec2, _ = _route(_settings(), text=cmd, meta={**_NOTE_META, "type": "todo", "intent": "do", "confidence": "low"})
+    assert rec2["decision"] == "save_only" and rec2["reason"] == "short"
+    rec3, _ = _route(_settings(), text=cmd, meta={**_NOTE_META, "type": "todo", "intent": "note"})
+    assert rec3["decision"] == "save_only" and rec3["reason"] == "short"
+
+
 def test_route_spawns_in_picked_project_and_journals_sid(journal):
     rec, sp = _route(_settings())
     assert rec["decision"] == "spawned" and rec["project"] == "govori" and rec["sid"] == "govori__golos-x"

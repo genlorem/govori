@@ -31,7 +31,9 @@ from govori.config import (
 # ---------------------------------------------------------------------------
 logger.remove()
 logger.add(sys.stdout, level="INFO")
-_log_file = Path.home() / ".config" / "govori" / "relay.log"
+# GOVORI_RELAY_LOG — путь журнала; тесты ставят его во временный каталог (conftest),
+# иначе pytest на de-vps пишет фейковые /note в боевой relay.log (сторож заметок читает его).
+_log_file = Path(os.environ.get("GOVORI_RELAY_LOG") or Path.home() / ".config" / "govori" / "relay.log")
 _log_file.parent.mkdir(parents=True, exist_ok=True)
 logger.add(str(_log_file), rotation="10 MB", retention=5, level="DEBUG")
 

@@ -19,6 +19,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# До импорта govori.server: журнал relay тестов — во временный файл, боевой relay.log не трогаем.
+import tempfile  # noqa: E402
+os.environ.setdefault("GOVORI_RELAY_LOG", os.path.join(tempfile.mkdtemp(prefix="govori-test-"), "relay.log"))
+
 
 # ---------------------------------------------------------------------------
 # Helpers

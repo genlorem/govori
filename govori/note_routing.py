@@ -180,7 +180,10 @@ def should_spawn(text: str, meta: dict, s: dict | None = None) -> tuple[bool, st
     note_type = (meta or {}).get('type')
     if note_type not in set(s['spawn_types']):
         return False, f'type:{note_type}'
-    if len((text or '').strip()) < int(s['min_chars']):
+    # Явная команда (intent=do, уверенный классификатор) длиной не отсекается:
+    # «Запусти сессию, чтобы скачать…» 05.12.2026 — 76 символов ушли в save_only.
+    explicit_cmd = (meta or {}).get('intent') == 'do' and (meta or {}).get('confidence') == 'high'
+    if not explicit_cmd and len((text or '').strip()) < int(s['min_chars']):
         return False, 'short'
     return True, 'ok'
 
